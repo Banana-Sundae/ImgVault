@@ -28,7 +28,7 @@ from database import (
     add_photos_to_album, remove_photos_from_album, get_album_photos, get_recent_photos,
     get_setting, set_setting, get_all_settings,
 )
-from indexer import scan_directory, PHOTOS_DIR, THUMB_DIR, ALL_EXTENSIONS, generate_thumbnail, generate_video_thumbnail
+from indexer import PHOTOS_DIR, THUMB_DIR, ALL_EXTENSIONS, generate_thumbnail, generate_video_thumbnail
 
 logger = logging.getLogger("snapvault")
 
@@ -45,6 +45,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 # Track indexing state
 indexing_status = {"running": False, "progress": 0, "total": 0, "last_run": None}
+_indexing_lock = threading.Lock()
 
 TRANSCODE_DIR = os.environ.get("TRANSCODE_DIR", "/data/transcoded")
 os.makedirs(TRANSCODE_DIR, exist_ok=True)
@@ -62,13 +63,17 @@ NEEDS_IMAGE_CONVERT = {".heic", ".heif", ".tiff", ".tif", ".bmp", ".avif"}
 
 
 def get_current_media_paths() -> set[str]:
-    """Return all current media paths on disk relative to PHOTOS_DIR."""
+    """Return all current media paths on disk relative to PHOTOS_DIR (skipping hidden dirs/files)."""
     current_paths = set()
-    for root, _, files in os.walk(PHOTOS_DIR):
+    root_dir = os.path.realpath(PHOTOS_DIR)
+    for root, dirnames, files in os.walk(root_dir):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         for filename in files:
+            if filename.startswith("."):
+                continue
             if os.path.splitext(filename)[1].lower() in ALL_EXTENSIONS:
                 full_path = os.path.join(root, filename)
-                current_paths.add(os.path.relpath(full_path, PHOTOS_DIR))
+                current_paths.add(os.path.relpath(full_path, root_dir))
     return current_paths
 
 
@@ -182,6 +187,23 @@ def _process_single_file(args):
     }
 
 
+def _start_indexer_thread(force_full: bool = False, quick: bool = False) -> bool:
+    """Atomically mark indexing as running and launch the background thread. Returns False if already running."""
+    with _indexing_lock:
+        if indexing_status["running"]:
+            return False
+        indexing_status["running"] = True
+        indexing_status["progress"] = 0
+        indexing_status["total"] = 0
+    thread = threading.Thread(
+        target=run_indexer,
+        kwargs={"force_full": force_full, "quick": quick},
+        daemon=True,
+    )
+    thread.start()
+    return True
+
+
 def run_indexer(force_full: bool = False, quick: bool = False):
     """Background indexing task with parallel processing and batch DB commits.
 
@@ -190,9 +212,10 @@ def run_indexer(force_full: bool = False, quick: bool = False):
       - quick=True: only scan files whose path is not yet in the DB (fast — for new photos)
       - default: incremental — hash-check every file and reprocess changed ones
     """
-    indexing_status["running"] = True
-    indexing_status["progress"] = 0
-    indexing_status["total"] = 0
+    with _indexing_lock:
+        indexing_status["running"] = True
+        indexing_status["progress"] = 0
+        indexing_status["total"] = 0
     mode_label = "full" if force_full else ("quick" if quick else "incremental")
     logger.info(f"Starting {mode_label} index scan of {PHOTOS_DIR}...")
 
@@ -221,22 +244,22 @@ def run_indexer(force_full: bool = False, quick: bool = False):
             known_paths = set()
             logger.info(f"Found {len(known_hashes)} already-indexed files in DB")
 
-        current_paths = get_current_media_paths()
-        logger.info(f"Found {len(current_paths)} media files on disk")
-
-        # Collect file paths to process
-        from pathlib import Path as _Path
-        from indexer import ALL_EXTENSIONS as _ALL_EXT
+        # Collect file paths to process in a single walk (skipping hidden dirs/files)
+        root_dir = os.path.realpath(PHOTOS_DIR)
         all_files = []
-        photos_path = _Path(PHOTOS_DIR)
-        for fp in photos_path.rglob("*"):
-            if fp.is_file() and fp.suffix.lower() in _ALL_EXT:
+        for dirpath, dirnames, files in os.walk(root_dir):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for filename in files:
+                if filename.startswith("."):
+                    continue
+                if os.path.splitext(filename)[1].lower() not in ALL_EXTENSIONS:
+                    continue
+                full_path = os.path.join(dirpath, filename)
                 if quick:
-                    # Skip files already in DB without even hashing them
-                    rel = str(fp.relative_to(photos_path))
+                    rel = os.path.relpath(full_path, root_dir)
                     if rel in known_paths:
                         continue
-                all_files.append(str(fp))
+                all_files.append(full_path)
 
         indexing_status["total"] = len(all_files)
         logger.info(f"Processing {len(all_files)} files with {WORKER_THREADS} threads...")
@@ -248,7 +271,7 @@ def run_indexer(force_full: bool = False, quick: bool = False):
 
         with ThreadPoolExecutor(max_workers=WORKER_THREADS) as executor:
             futures = {
-                executor.submit(_process_single_file, (fp, PHOTOS_DIR, known_hashes, geocode_lang)): fp
+                executor.submit(_process_single_file, (fp, root_dir, known_hashes, geocode_lang)): fp
                 for fp in all_files
             }
 
@@ -296,7 +319,8 @@ def run_indexer(force_full: bool = False, quick: bool = False):
     except Exception as e:
         logger.error(f"Indexing failed: {e}")
     finally:
-        indexing_status["running"] = False
+        with _indexing_lock:
+            indexing_status["running"] = False
 
 
 def _cleanup_cached_files(photo_id: str, thumbnail_path: Optional[str] = None):
@@ -326,8 +350,7 @@ async def lifespan(app: FastAPI):
     # Startup: init DB and run initial index
     init_db()
     uploads.cleanup_stale_temp_files()
-    thread = threading.Thread(target=run_indexer, daemon=True)
-    thread.start()
+    _start_indexer_thread()
     yield
     # Shutdown: nothing needed
 
@@ -356,13 +379,17 @@ def _with_session(body: dict, request: Request, token: str) -> JSONResponse:
     session = auth.read_session(token)
     # "Keep me signed in" → the cookie outlives the browser; otherwise it goes when the browser closes
     max_age = int(session.expires - time.time()) if (session and session.remember) else None
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+    )
     response.set_cookie(
         auth.COOKIE_NAME,
         token,
         max_age=max_age,
         httponly=True,       # not readable by page scripts
         samesite="lax",      # not sent on cross-site requests
-        secure=request.url.scheme == "https",
+        secure=is_https,
         path="/",
     )
     return response
@@ -511,20 +538,7 @@ def list_photos(
         sort=sort, order=order, seed=seed,
     )
 
-    stale_paths = [
-        p["path"] for p in photos
-        if not os.path.exists(os.path.join(PHOTOS_DIR, p["path"]))
-    ]
-    if stale_paths:
-        purge_stale_photos(stale_paths)
-        photos = [p for p in photos if p["path"] not in set(stale_paths)]
-        total = max(0, total - len(set(stale_paths)))
-
-    # Format for frontend
-    items = []
-    for p in photos:
-        items.append(_format_photo(p))
-
+    items = [_format_photo(p) for p in photos]
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
@@ -540,16 +554,6 @@ def list_map_photos(
     limit: int = Query(20000, ge=1, le=100000),
 ):
     photos = get_map_photos(query=q, folder=folder, limit=limit)
-
-    stale_paths = [
-        p["path"] for p in photos
-        if not os.path.exists(os.path.join(PHOTOS_DIR, p["path"]))
-    ]
-    if stale_paths:
-        purge_stale_photos(stale_paths)
-        stale_path_set = set(stale_paths)
-        photos = [p for p in photos if p["path"] not in stale_path_set]
-
     items = [_format_photo(p) for p in photos]
     return {"items": items, "total": len(items)}
 
@@ -634,24 +638,46 @@ def get_thumbnail(photo_id: str):
     return FileResponse(thumb_path, media_type=media_type, headers={"Cache-Control": "public, max-age=2592000"})
 
 
+_cache_locks: dict[str, threading.Lock] = {}
+_cache_locks_guard = threading.Lock()
+
+
+def _get_cache_lock(key: str) -> threading.Lock:
+    with _cache_locks_guard:
+        lock = _cache_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _cache_locks[key] = lock
+        return lock
+
+
 def convert_image_to_jpeg(source: str, photo_id: str) -> Optional[str]:
-    """Convert HEIC/TIFF/BMP etc to JPEG for browser compatibility. Cached."""
+    """Convert HEIC/TIFF/BMP etc to JPEG for browser compatibility. Cached atomically."""
     out_path = os.path.join(CONVERT_DIR, f"{photo_id}.jpg")
     if os.path.exists(out_path):
         return out_path
-    try:
-        from PIL import Image, ImageOps
-        from pillow_heif import register_heif_opener
-        register_heif_opener()
-        with Image.open(source) as img:
-            img = ImageOps.exif_transpose(img)
-            if img.mode not in ("RGB",):
-                img = img.convert("RGB")
-            img.save(out_path, "JPEG", quality=90, optimize=True)
-        return out_path
-    except Exception as e:
-        logger.warning(f"Image conversion failed for {source}: {e}")
-        return None
+    with _get_cache_lock(f"convert:{photo_id}"):
+        if os.path.exists(out_path):
+            return out_path
+        tmp_path = f"{out_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            from PIL import Image, ImageOps
+            from pillow_heif import register_heif_opener
+            register_heif_opener()
+            with Image.open(source) as img:
+                img = ImageOps.exif_transpose(img)
+                if img.mode not in ("RGB",):
+                    img = img.convert("RGB")
+                img.save(tmp_path, "JPEG", quality=90, optimize=True)
+            os.replace(tmp_path, out_path)
+            return out_path
+        except Exception as e:
+            logger.warning(f"Image conversion failed for {source}: {e}")
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            return None
 
 
 def ranged_file_response(filepath: str, media_type: str, request: Request):
@@ -659,17 +685,41 @@ def ranged_file_response(filepath: str, media_type: str, request: Request):
     file_size = os.path.getsize(filepath)
     range_header = request.headers.get("range")
 
-    if not range_header:
+    if not range_header or file_size == 0:
         return FileResponse(filepath, media_type=media_type, headers={
             "Accept-Ranges": "bytes",
             "Cache-Control": "public, max-age=604800",
         })
 
-    # Parse Range: bytes=start-end
-    range_spec = range_header.replace("bytes=", "").strip()
-    parts = range_spec.split("-")
-    start = int(parts[0]) if parts[0] else 0
-    end = int(parts[1]) if len(parts) > 1 and parts[1] else file_size - 1
+    # Parse single byte range: bytes=start-end | bytes=start- | bytes=-suffix
+    if not range_header.startswith("bytes="):
+        raise HTTPException(status_code=416, detail="Invalid Range header")
+    range_spec = range_header[len("bytes="):].strip()
+    if "," in range_spec or "-" not in range_spec:
+        raise HTTPException(status_code=416, detail="Unsupported Range header")
+
+    start_str, end_str = range_spec.split("-", 1)
+    try:
+        if start_str == "":
+            # Suffix range: last N bytes
+            suffix_len = int(end_str)
+            if suffix_len <= 0:
+                raise ValueError("suffix must be positive")
+            start = max(0, file_size - suffix_len)
+            end = file_size - 1
+        else:
+            start = int(start_str)
+            end = int(end_str) if end_str else file_size - 1
+    except ValueError:
+        raise HTTPException(status_code=416, detail="Malformed Range header")
+
+    if start < 0 or start >= file_size or end < start:
+        return JSONResponse(
+            {"detail": "Range Not Satisfiable"},
+            status_code=416,
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+
     end = min(end, file_size - 1)
     length = end - start + 1
 
@@ -698,26 +748,36 @@ def ranged_file_response(filepath: str, media_type: str, request: Request):
 
 
 def transcode_to_mp4(source: str, photo_id: str) -> Optional[str]:
-    """Transcode a video to H.264 MP4 for browser compatibility. Returns cached path."""
+    """Transcode a video to H.264 MP4 for browser compatibility. Returns cached path atomically."""
     out_path = os.path.join(TRANSCODE_DIR, f"{photo_id}.mp4")
     if os.path.exists(out_path):
         return out_path
-    try:
-        subprocess.run(
-            [
-                "ffmpeg", "-i", source,
-                "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-                "-c:a", "aac", "-b:a", "128k",
-                "-movflags", "+faststart",
-                "-y", out_path,
-            ],
-            capture_output=True, timeout=600,
-        )
-        if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+    with _get_cache_lock(f"transcode:{photo_id}"):
+        if os.path.exists(out_path):
             return out_path
-        return None
-    except Exception as e:
-        logger.warning(f"Transcode failed for {source}: {e}")
+        tmp_path = os.path.join(TRANSCODE_DIR, f".{photo_id}.{os.getpid()}.{threading.get_ident()}.tmp.mp4")
+        try:
+            result = subprocess.run(
+                [
+                    "ffmpeg", "-i", source,
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-movflags", "+faststart",
+                    "-y", tmp_path,
+                ],
+                capture_output=True, timeout=600,
+            )
+            if result.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
+                os.replace(tmp_path, out_path)
+                return out_path
+            logger.warning(f"Transcode failed for {source} (rc={result.returncode})")
+        except Exception as e:
+            logger.warning(f"Transcode failed for {source}: {e}")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
         return None
 
 
@@ -875,7 +935,13 @@ def delete_photos_endpoint(req: DeletePhotosRequest):
                 moved_to_trash += 1
                 logger.info(f"Moved to trash: {entry['path']}")
             except OSError as e:
+                # Re-insert into photos DB if the move failed so DB stays consistent with disk
                 logger.warning(f"Failed to move to trash {entry['path']}: {e}")
+                try:
+                    upsert_photo(entry)
+                except Exception:
+                    pass
+                continue
 
         # Add to trash DB table
         add_to_trash({
@@ -903,6 +969,9 @@ def delete_photos_endpoint(req: DeletePhotosRequest):
             "file_modified_at": entry.get("file_modified_at"),
         })
 
+    if removed:
+        _cleanup_cache["data"] = None
+
     return {"deleted": len(removed), "movedToTrash": moved_to_trash, "ids": [r["id"] for r in removed]}
 
 
@@ -929,7 +998,8 @@ def get_trash_thumbnail(item_id: str):
     if not os.path.exists(thumb_path):
         raise HTTPException(status_code=404, detail="Thumbnail file missing")
 
-    return FileResponse(thumb_path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+    media_type = "image/webp" if thumb_path.endswith(".webp") else "image/jpeg"
+    return FileResponse(thumb_path, media_type=media_type, headers={"Cache-Control": "public, max-age=2592000"})
 
 
 class RestoreRequest(BaseModel):
@@ -975,10 +1045,21 @@ def restore_from_trash(req: RestoreRequest):
                     "gps_lng": item.get("gps_lng"),
                     "thumbnail_path": item.get("thumbnail_path"),
                     "file_hash": item.get("file_hash"),
+                    "phash": item.get("phash"),
+                    "country": item.get("country"),
+                    "city": item.get("city"),
                     "file_modified_at": item.get("file_modified_at"),
                 })
             except OSError as e:
                 logger.warning(f"Failed to restore {item['original_path']}: {e}")
+                # Put back into trash DB so the trashed file isn't orphaned
+                try:
+                    add_to_trash(item)
+                except Exception:
+                    pass
+
+    if restored:
+        _cleanup_cache["data"] = None
 
     return {"restored": restored, "ids": [i["id"] for i in items]}
 
@@ -1019,20 +1100,13 @@ def reindex(
     full: bool = Query(True, description="Reprocess all files, even unchanged ones"),
     quick: bool = Query(False, description="Quick mode: only scan files not yet in the database"),
 ):
-    if indexing_status["running"]:
+    # Quick mode overrides full
+    force_full = full and not quick
+    if not _start_indexer_thread(force_full=force_full, quick=quick):
         return JSONResponse(
             status_code=409,
             content={"message": "Indexing already in progress", "status": indexing_status},
         )
-
-    # Quick mode overrides full
-    force_full = full and not quick
-    thread = threading.Thread(
-        target=run_indexer,
-        kwargs={"force_full": force_full, "quick": quick},
-        daemon=True,
-    )
-    thread.start()
     return {"message": "Reindexing started", "status": indexing_status, "full": force_full, "quick": quick}
 
 
@@ -1133,10 +1207,8 @@ def list_albums():
 
 def _album_cover_url(a: dict) -> Optional[str]:
     """Resolve album cover thumbnail URL: explicit cover_photo_id first, then latest photo."""
-    if a.get("cover_photo_id"):
-        photo = get_photo_by_id(a["cover_photo_id"])
-        if photo and photo.get("thumbnail_path"):
-            return f"/api/thumbnails/{photo['id']}"
+    if a.get("cover_photo_id") and a.get("explicit_cover_thumb"):
+        return f"/api/thumbnails/{a['cover_photo_id']}"
     if a.get("cover_thumb"):
         # Fallback: latest photo thumbnail
         try:
@@ -1236,7 +1308,8 @@ def update_setting(key: str, body: SettingUpdate):
 
 def _index_uploaded_file(abs_path: str) -> Optional[str]:
     """Index one new file straight away so it shows up without a rescan. Returns its id."""
-    result = _process_single_file((abs_path, PHOTOS_DIR, {}, get_setting("geocode_language", "en")))
+    root_dir = os.path.realpath(PHOTOS_DIR)
+    result = _process_single_file((os.path.realpath(abs_path), root_dir, {}, get_setting("geocode_language", "en")))
     if not result:
         return None
     upsert_photo(result)
@@ -1247,11 +1320,12 @@ def _index_uploaded_file(abs_path: str) -> Optional[str]:
 def _find_library_copy(abs_path: str) -> Optional[str]:
     """Path of an indexed file with exactly the same content as abs_path, if there is one.
     Only files of the same size are read, so this stays fast on big libraries."""
-    rel_self = os.path.relpath(abs_path, PHOTOS_DIR).replace(os.sep, "/")
+    root_dir = os.path.realpath(PHOTOS_DIR)
+    rel_self = os.path.relpath(os.path.realpath(abs_path), root_dir).replace(os.sep, "/")
     for rel in get_paths_by_size(os.path.getsize(abs_path)):
         if rel == rel_self:
             continue
-        other = os.path.join(PHOTOS_DIR, rel)
+        other = os.path.join(root_dir, rel)
         if os.path.isfile(other) and reddit_dl.same_content(abs_path, other):
             return rel
     return None
@@ -1311,7 +1385,7 @@ async def upload_file(
         with open(tmp_path, "wb") as out:
             async for chunk in request.stream():
                 if chunk:
-                    out.write(chunk)
+                    await run_in_threadpool(out.write, chunk)
                     size += len(chunk)
     except Exception as e:
         if os.path.exists(tmp_path):
@@ -1332,7 +1406,7 @@ async def upload_file(
             os.remove(tmp_path)
         raise HTTPException(status_code=500, detail=f"Could not save file: {e.strerror}")
 
-    rel_path = os.path.relpath(final_path, PHOTOS_DIR).replace(os.sep, "/")
+    rel_path = os.path.relpath(final_path, os.path.realpath(PHOTOS_DIR)).replace(os.sep, "/")
     logger.info(f"Uploaded: {rel_path} ({size} bytes)")
 
     photo = None

@@ -11,19 +11,38 @@ interface RecentViewProps {
 export default function RecentView({ onSelectPhoto }: RecentViewProps) {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
 
-  useEffect(() => {
+  const load = () => {
     setLoading(true);
+    setError(false);
     fetchRecentPhotos(300)
       .then(res => setPhotos(res.items))
-      .catch(console.error)
+      .catch((e) => {
+        console.error(e);
+        setError(true);
+      })
       .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    load();
   }, []);
 
   if (loading) {
     return (
       <div className="flex items-center justify-center h-full">
         <div className="w-8 h-8 rounded-full border-2 border-muted-foreground/20 border-t-primary animate-spin" />
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="flex flex-col items-center justify-center h-full text-muted-foreground gap-2">
+        <Clock className="h-10 w-10 opacity-40" />
+        <p className="text-sm text-destructive">Failed to load recently added files</p>
+        <button onClick={load} className="text-xs text-primary hover:underline">Retry</button>
       </div>
     );
   }

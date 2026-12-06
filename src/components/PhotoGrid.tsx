@@ -198,6 +198,10 @@ export default function PhotoGrid({ photos, onSelect, hasMore, loadingMore, onLo
     overscan: 8,
   });
 
+  useEffect(() => {
+    virtualizer.measure();
+  }, [rows, cols, virtualizer]);
+
   // Infinite scroll: load more when near bottom
   useEffect(() => {
     if (!hasMore || !onLoadMore) return;

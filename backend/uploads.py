@@ -12,8 +12,10 @@ import json
 import time
 import uuid
 import shutil
+import socket
 import logging
 import tempfile
+import ipaddress
 import threading
 import urllib.parse
 import urllib.request
@@ -41,6 +43,27 @@ _name_lock = threading.Lock()   # picking a free filename + renaming must not in
 
 class UploadError(ValueError):
     """A request the user can fix (bad folder, unsupported file, ...)."""
+
+
+def _reject_local_host(hostname: str) -> None:
+    """Block loopback/link-local/unspecified hosts to prevent SSRF against local services."""
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host or host in ("localhost", "ip6-localhost", "ip6-loopback"):
+        raise UploadError("Downloads from local addresses are not allowed")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+            raise UploadError("Downloads from local addresses are not allowed")
+        return
+    except ValueError:
+        pass
+    try:
+        for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+                raise UploadError("Downloads from local addresses are not allowed")
+    except socket.gaierror:
+        pass
 
 
 # ── Paths ─────────────────────────────────────────────────────────
@@ -112,13 +135,28 @@ def place_file(src: str, dest_dir: str, filename: str, mtime: Optional[float] = 
         final = _reserve_unique(dest_dir, filename)
         # Hold the name with an empty file so a parallel upload can't take it
         open(final, "xb").close()
+    staged = None
     try:
-        shutil.move(src, final)
+        # Cross-filesystem shutil.move copies directly into `final`, which would expose a
+        # partially written media file to scans. Stage into a hidden file in dest_dir first.
+        if os.stat(src).st_dev != os.stat(dest_dir).st_dev:
+            staged = temp_upload_path(dest_dir)
+            shutil.copy2(src, staged)
+            os.replace(staged, final)
+            staged = None
+            try:
+                os.remove(src)
+            except OSError:
+                pass
+        else:
+            os.replace(src, final)
     except Exception:
-        try:
-            os.remove(final)
-        except OSError:
-            pass
+        for p in (staged, final):
+            if p:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
         raise
     if mtime:
         try:
@@ -195,11 +233,18 @@ def _reddit_meta_path() -> str:
 def _write_private(path: str, data: bytes) -> None:
     """Write a file readable only by its owner, atomically (the cookies are a login)."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp"
+    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def reddit_login_status() -> dict:
@@ -239,16 +284,7 @@ def save_reddit_cookies(text: str) -> dict:
     except Exception as e:   # Reddit unreachable right now: keep them, they're checked on use
         logger.warning(f"Could not check the Reddit login: {e}")
 
-    tmp = os.path.join(tempfile.gettempdir(), f"reddit-cookies-{uuid.uuid4().hex}.txt")
-    try:
-        jar.save(tmp, ignore_discard=True, ignore_expires=True)
-        with open(tmp, "rb") as f:
-            _write_private(reddit_cookies_path(), f.read())
-    finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    reddit_dl.save_cookie_jar_atomic(jar, reddit_cookies_path())
     _write_private(_reddit_meta_path(), json.dumps(
         {"user": user, "savedAt": datetime.now().isoformat(timespec="seconds")}).encode())
     logger.info(f"Reddit login saved{f' (u/{user})' if user else ''}")
@@ -256,11 +292,12 @@ def save_reddit_cookies(text: str) -> dict:
 
 
 def remove_reddit_cookies() -> None:
-    for path in (reddit_cookies_path(), _reddit_meta_path()):
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
+    with reddit_dl._cookie_file_lock:
+        for path in (reddit_cookies_path(), _reddit_meta_path()):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
 
 
 # ── URL download jobs ─────────────────────────────────────────────
@@ -345,6 +382,7 @@ class DownloadManager:
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise UploadError("Enter a full http:// or https:// link")
+        _reject_local_host(parsed.hostname or "")
         reddit_user = reddit_dl.profile_user_from_url(url)
         if reddit_user and user_subfolder:
             folder_abs, folder_rel = self._reddit_folder(folder, reddit_user)
@@ -379,7 +417,8 @@ class DownloadManager:
         return resolve_folder(rel, create=True)
 
     def get(self, job_id: str) -> Optional[DownloadJob]:
-        return self._jobs.get(job_id)
+        with self._lock:
+            return self._jobs.get(job_id)
 
     def list_jobs(self) -> "list[DownloadJob]":
         with self._lock:
@@ -387,18 +426,18 @@ class DownloadManager:
             return sorted(self._jobs.values(), key=lambda j: j.created, reverse=True)
 
     def cancel_or_dismiss(self, job_id: str) -> bool:
-        job = self._jobs.get(job_id)
-        if not job:
-            return False
-        if job.status in ("queued", "downloading", "processing"):
-            job.cancel_requested = True
-            if job.status == "queued":
-                job.status = "cancelled"
-                job.finished = time.time()
-        else:
-            with self._lock:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return False
+            if job.status in ("queued", "downloading", "processing"):
+                job.cancel_requested = True
+                if job.status == "queued":
+                    job.status = "cancelled"
+                    job.finished = time.time()
+            else:
                 self._jobs.pop(job_id, None)
-        return True
+            return True
 
     def _prune(self) -> None:
         """Forget finished jobs after an hour."""
@@ -409,9 +448,12 @@ class DownloadManager:
     # -- worker --
 
     def _run(self, job: DownloadJob) -> None:
-        if job.cancel_requested:
-            return
-        job.status = "downloading"
+        with self._lock:
+            if job.cancel_requested:
+                job.status = "cancelled"
+                job.finished = job.finished or time.time()
+                return
+            job.status = "downloading"
         os.makedirs(UPLOAD_TMP_DIR, exist_ok=True)
         work_dir = tempfile.mkdtemp(prefix=f"{job.id}-", dir=UPLOAD_TMP_DIR)
         if job.kind == "reddit":

@@ -70,8 +70,21 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
-export default function StatsDashboard({ stats }: StatsDashboardProps) {
+export default function StatsDashboard({ stats, error, onRetry }: StatsDashboardProps & { error?: boolean; onRetry?: () => void }) {
   const [locationView, setLocationView] = useState<'country' | 'city' | 'location'>('country');
+
+  if (error) {
+    return (
+      <div className="flex items-center justify-center h-full">
+        <div className="text-center fade-in space-y-2">
+          <p className="text-sm text-destructive">Failed to load library stats</p>
+          {onRetry && (
+            <button onClick={onRetry} className="text-xs text-primary hover:underline">Retry</button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (!stats) {
     return (

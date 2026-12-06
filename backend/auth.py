@@ -150,7 +150,7 @@ def set_login(username: str, password: Optional[str]):
         raise LoginError(f"Username must be {MAX_USERNAME_LENGTH} characters or fewer")
     existing = _load_config()
     if password is None:
-        if not existing:
+        if not existing or existing.get("locked") or not existing.get("hash"):
             raise LoginError("A password is required")
         cfg = dict(existing, username=username)
     else:
@@ -307,26 +307,35 @@ def revoke_session(token: Optional[str], now: Optional[float] = None):
 
 # ---------- credential checks with rate limiting ----------
 
-_failures: dict[str, tuple[int, float]] = {}  # address -> (failure count, locked until)
+_failures: dict[str, tuple[int, float, float]] = {}  # address -> (failure count, locked until, last seen)
 _fail_lock = threading.Lock()
+_FAILURE_TTL_SECONDS = 3600
+
+
+def _prune_failures(now: float):
+    for addr in [k for k, (_, locked_until, seen) in _failures.items()
+                 if locked_until <= now and now - seen > _FAILURE_TTL_SECONDS]:
+        del _failures[addr]
 
 
 def seconds_locked(address: str, now: Optional[float] = None) -> int:
     now = now or time.time()
     with _fail_lock:
-        _, locked_until = _failures.get(address, (0, 0.0))
+        _prune_failures(now)
+        _, locked_until, _ = _failures.get(address, (0, 0.0, 0.0))
     return max(0, int(locked_until - now + 0.999))
 
 
 def _record(address: str, ok: bool, now: float):
     with _fail_lock:
+        _prune_failures(now)
         if ok:
             _failures.pop(address, None)
         else:
-            count, _ = _failures.get(address, (0, 0.0))
+            count, _, _ = _failures.get(address, (0, 0.0, 0.0))
             count += 1
             locked_until = now + LOCKOUT_SECONDS if count >= MAX_FAILURES else 0.0
-            _failures[address] = (0 if locked_until else count, locked_until)
+            _failures[address] = (0 if locked_until else count, locked_until, now)
 
 
 def check_credentials(address: str, username: str, password: str, now: Optional[float] = None) -> bool:

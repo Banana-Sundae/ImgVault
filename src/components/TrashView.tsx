@@ -29,7 +29,9 @@ function formatFileSize(bytes: number) {
 }
 
 function daysUntilPurge(deletedAt: string) {
-  const deleted = new Date(deletedAt + 'Z');
+  const iso = deletedAt.includes('T') ? deletedAt : deletedAt.replace(' ', 'T');
+  const deleted = new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : `${iso}Z`);
+  if (Number.isNaN(deleted.getTime())) return 0;
   const purgeDate = new Date(deleted.getTime() + 30 * 24 * 60 * 60 * 1000);
   const now = new Date();
   const days = Math.max(0, Math.ceil((purgeDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)));
@@ -39,16 +41,19 @@ function daysUntilPurge(deletedAt: string) {
 export default function TrashView() {
   const [items, setItems] = useState<TrashItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [processing, setProcessing] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
+    setError(false);
     try {
       const result = await fetchTrash();
       setItems(result.items);
     } catch (e) {
       console.error('Failed to load trash:', e);
+      setError(true);
     } finally {
       setLoading(false);
     }
@@ -123,6 +128,18 @@ export default function TrashView() {
         <div className="text-center fade-in">
           <div className="w-8 h-8 rounded-full border-2 border-muted-foreground/20 border-t-primary animate-spin mx-auto mb-3" />
           <p className="text-sm text-muted-foreground">Loading trash...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="flex items-center justify-center h-full">
+        <div className="text-center fade-in space-y-2">
+          <Trash2 className="h-10 w-10 text-muted-foreground/40 mx-auto" />
+          <p className="text-sm text-destructive">Failed to load trash</p>
+          <button onClick={load} className="text-xs text-primary hover:underline">Retry</button>
         </div>
       </div>
     );

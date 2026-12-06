@@ -43,12 +43,22 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     return () => window.removeEventListener(AUTH_CHANGED_EVENT, check);
   }, [check]);
 
+  const clearPrivateCaches = useCallback(() => {
+    if (typeof caches === 'undefined') return;
+    caches.delete('thumbnail-cache').catch(() => {});
+    caches.delete('api-cache').catch(() => {});
+  }, []);
+
   // Any API call that comes back "not logged in" → login page
   useEffect(() => {
-    const onUnauthorized = () => setState('login');
+    const onUnauthorized = () => {
+      clearPrivateCaches();
+      setLoginOn(true);
+      setState('login');
+    };
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
-  }, []);
+  }, [clearPrivateCaches]);
 
   // Activity tracking and lock-on-return, only while signed in with a login set up
   const lastActivity = useRef(Date.now());
@@ -66,7 +76,10 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     // Has the session ended while we weren't looking? Show the login page if so.
     const lockIfExpired = async () => {
       const status = await fetchAuthStatus();
-      if (status?.enabled && !status.authenticated) setState('login');
+      if (status?.enabled && !status.authenticated) {
+        clearPrivateCaches();
+        setState('login');
+      }
     };
 
     const onActivity = () => {
@@ -110,6 +123,7 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     return (
       <LoginPage
         onSuccess={() => {
+          setLoginOn(true);
           setSession((s) => s + 1);
           setState('ok');
         }}

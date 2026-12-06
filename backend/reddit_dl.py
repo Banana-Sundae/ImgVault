@@ -49,6 +49,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -59,6 +60,7 @@ from typing import Callable, Iterator, Optional
 
 USER_AGENT = "script:imgvault-reddit-downloader:v1.0 (personal archiving tool)"
 ARCHIVE_NAME = ".reddit-archive.txt"
+_cookie_file_lock = threading.Lock()
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".heic", ".bmp"}
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".m4v"}
@@ -90,9 +92,21 @@ def _is_reddit_domain(domain: str) -> bool:
     return d == "reddit.com" or d.endswith(".reddit.com")
 
 
+def _is_reddit_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in REDDIT_HOSTS)
+
+
 def _make_cookie(name: str, value: str, domain: str, path: str = "/", secure: bool = True,
                  expires: Optional[float] = None) -> http.cookiejar.Cookie:
-    exp = int(expires) if expires and float(expires) > 0 else None
+    exp = None
+    if expires is not None and expires != "":
+        try:
+            val = float(expires)
+            if val > 0:
+                exp = int(val)
+        except (TypeError, ValueError):
+            exp = None
     return http.cookiejar.Cookie(
         version=0, name=name, value=value, port=None, port_specified=False,
         domain=domain, domain_specified=True, domain_initial_dot=domain.startswith("."),
@@ -147,10 +161,30 @@ def has_login_cookie(jar: http.cookiejar.CookieJar) -> bool:
 
 
 def load_cookies(path: str) -> http.cookiejar.MozillaCookieJar:
-    with open(path, encoding="utf-8", errors="replace") as f:
-        jar = parse_cookies(f.read())
+    with _cookie_file_lock:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            jar = parse_cookies(f.read())
     jar.filename = path
     return jar
+
+
+def save_cookie_jar_atomic(jar: http.cookiejar.MozillaCookieJar, path: str) -> None:
+    """Save a MozillaCookieJar atomically with 0o600 permissions."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with _cookie_file_lock:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
+        try:
+            jar.save(tmp, ignore_discard=True, ignore_expires=True)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
 
 class Reddit:
@@ -159,10 +193,12 @@ class Reddit:
 
     def __init__(self, client_id: str = "", client_secret: str = "",
                  username: str = "", password: str = "", verbose: bool = False,
-                 cookies: Optional[http.cookiejar.CookieJar] = None):
+                 cookies: Optional[http.cookiejar.CookieJar] = None,
+                 should_cancel: Optional[Callable[[], bool]] = None):
         self.verbose = verbose
         self.token: Optional[str] = None
         self.cookies = cookies
+        self._should_cancel = should_cancel or (lambda: False)
         if client_id and client_secret:
             self.token = self._get_token(client_id, client_secret, username, password)
         if self.cookies is not None and not any(c.name == "over18" for c in self.cookies):
@@ -170,6 +206,16 @@ class Reddit:
         self._opener = urllib.request.build_opener(
             *([urllib.request.HTTPCookieProcessor(self.cookies)] if self.cookies is not None else [])
         )
+
+    def _sleep(self, seconds: float) -> None:
+        end = time.monotonic() + max(0.0, seconds)
+        while True:
+            if self._should_cancel():
+                raise Cancelled()
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.5, remaining))
 
     def whoami(self) -> Optional[str]:
         """The account name the cookies are signed in as, or None if they aren't."""
@@ -191,7 +237,7 @@ class Reddit:
         jar = self.cookies
         if isinstance(jar, http.cookiejar.MozillaCookieJar) and jar.filename:
             try:
-                jar.save(ignore_discard=True, ignore_expires=True)
+                save_cookie_jar_atomic(jar, jar.filename)
             except OSError:
                 pass
 
@@ -227,6 +273,8 @@ class Reddit:
                 headers["Cookie"] = "over18=1"
 
         for attempt in range(6):
+            if self._should_cancel():
+                raise Cancelled()
             req = urllib.request.Request(url, headers=headers)
             try:
                 with self._opener.open(req, timeout=30) as resp:
@@ -236,7 +284,7 @@ class Reddit:
                 if e.code == 429 or e.code >= 500:
                     wait = _retry_after(e.headers, default=5 * (attempt + 1))
                     print(f"  Reddit says slow down (HTTP {e.code}); waiting {wait:.0f}s…", file=sys.stderr)
-                    time.sleep(wait)
+                    self._sleep(wait)
                     continue
                 if e.code == 404:
                     raise RedditError("User not found (or the account is suspended / deleted)") from e
@@ -254,11 +302,10 @@ class Reddit:
             except urllib.error.URLError as e:
                 if attempt == 5:
                     raise RedditError(f"Could not reach Reddit: {e.reason}") from e
-                time.sleep(5)
+                self._sleep(5)
         raise RedditError("Reddit kept refusing requests; try again later")
 
-    @staticmethod
-    def _respect_rate_limit(headers) -> None:
+    def _respect_rate_limit(self, headers) -> None:
         try:
             remaining = float(headers.get("x-ratelimit-remaining", "10"))
             reset = float(headers.get("x-ratelimit-reset", "0"))
@@ -266,7 +313,7 @@ class Reddit:
             return
         if remaining < 2 and reset > 0:
             print(f"  Rate limit reached; waiting {reset:.0f}s…", file=sys.stderr)
-            time.sleep(reset + 1)
+            self._sleep(reset + 1)
 
     def submissions(self, user: str, sort: str = "new", time_filter: str = "all",
                     pause: float = 1.0) -> Iterator[dict]:
@@ -283,7 +330,7 @@ class Reddit:
             after = data.get("after")
             if not after:
                 return
-            time.sleep(pause)
+            self._sleep(pause)
 
 
 def _retry_after(headers, default: float) -> float:
@@ -413,7 +460,8 @@ def _ext_of(url: str) -> str:
 
 
 
-def reddit_from_env(verbose: bool = False, cookies_file: Optional[str] = None) -> Reddit:
+def reddit_from_env(verbose: bool = False, cookies_file: Optional[str] = None,
+                    should_cancel: Optional[Callable[[], bool]] = None) -> Reddit:
     """Signed in with the app credentials in REDDIT_CLIENT_ID / _SECRET (etc.) if set, else
     with the browser cookies in cookies_file or REDDIT_COOKIES_FILE, else anonymous."""
     cid, secret = os.environ.get("REDDIT_CLIENT_ID", ""), os.environ.get("REDDIT_CLIENT_SECRET", "")
@@ -427,7 +475,7 @@ def reddit_from_env(verbose: bool = False, cookies_file: Optional[str] = None) -
         except CookieError as e:
             raise RedditError(f"Reddit cookies file: {e}") from e
     return Reddit(cid, secret, os.environ.get("REDDIT_USERNAME", ""), os.environ.get("REDDIT_PASSWORD", ""),
-                  verbose=verbose, cookies=cookies)
+                  verbose=verbose, cookies=cookies, should_cancel=should_cancel)
 
 
 # ── Downloading ──────────────────────────────────────────────────
@@ -515,7 +563,9 @@ class ProfileDownloader:
         if not o.dry_run:
             os.makedirs(self.out_dir, exist_ok=True)
         archive = self._archive = load_archive(self.archive_path)
-        reddit = self._reddit = self._reddit or reddit_from_env(o.verbose, o.reddit_cookies)
+        reddit = self._reddit = self._reddit or reddit_from_env(
+            o.verbose, o.reddit_cookies, should_cancel=self._should_cancel,
+        )
         seen: set[str] = set()
 
         for post in reddit.submissions(self.user, o.sort, o.time_filter, o.pause):
@@ -569,7 +619,7 @@ class ProfileDownloader:
                 continue
             base = file_base(post, self.out_dir, i if len(media) > 1 else None)
             try:
-                files = self._download_ytdlp(m, base) if m.via_ytdlp else self._download_direct(m.url, base)
+                staged = self._download_ytdlp(m, base) if m.via_ytdlp else self._download_direct(m.url, base)
             except SkipMedia as e:
                 self.stats["skipped"] += 1
                 self._log(f"    skipped {m.url}: {e}", False)
@@ -581,28 +631,32 @@ class ProfileDownloader:
                 self.stats["failed"] += 1
                 self._log(f"    FAILED {m.url}: {_clean_error(e)}", True)
                 continue
-            for f in files:
+            for part_path, dest in staged:
                 existing = None
                 try:
-                    existing = self._folder_index.find(f) or (
-                        self._find_elsewhere(f) if self._find_elsewhere else None)
+                    existing = self._folder_index.find(part_path) or (
+                        self._find_elsewhere(part_path) if self._find_elsewhere else None)
                 except Exception as e:
-                    self._log(f"    duplicate check failed for {os.path.basename(f)}: {e}", True)
+                    self._log(f"    duplicate check failed for {os.path.basename(dest)}: {e}", True)
                 if existing:
-                    os.remove(f)
+                    try:
+                        os.remove(part_path)
+                    except OSError:
+                        pass
                     self.stats["duplicates"] += 1
                     self._log(f"    duplicate of {existing}, not kept", False)
                     continue
+                os.replace(part_path, dest)
                 if mtime:
                     try:
-                        os.utime(f, (mtime, mtime))
+                        os.utime(dest, (mtime, mtime))
                     except OSError:
                         pass
                 self.stats["files"] += 1
-                self.files.append(f)
-                self._folder_index.add(f)
-                self._log(f"    saved {os.path.basename(f)}", False)
-                self._on_file(f)
+                self.files.append(dest)
+                self._folder_index.add(dest)
+                self._log(f"    saved {os.path.basename(dest)}", False)
+                self._on_file(dest)
             self._remember(f"m:{m.key}")
         return ok
 
@@ -611,7 +665,7 @@ class ProfileDownloader:
             add_to_archive(self.archive_path, entry)
             self._archive.add(entry)
 
-    def _download_direct(self, url: str, dest_base: str) -> list[str]:
+    def _download_direct(self, url: str, dest_base: str) -> list[tuple[str, str]]:
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
             resp = urllib.request.urlopen(req, timeout=60)
@@ -629,8 +683,8 @@ class ProfileDownloader:
                 ext = MIME_EXTS.get(ctype) or mimetypes.guess_extension(ctype) or ""
             if ext == ".jpe":
                 ext = ".jpg"
-            if not (ctype.startswith(("image/", "video/")) or ext in MEDIA_EXTS):
-                raise SkipMedia(f"not a photo or video ({ctype or 'unknown type'})")
+            if ext not in MEDIA_EXTS:
+                raise SkipMedia(f"not a supported photo or video ({ctype or 'unknown type'})")
             dest = dest_base + ext
             part = dest + ".part"   # not a media extension, so the indexer ignores it
             try:
@@ -647,10 +701,9 @@ class ProfileDownloader:
                 except OSError:
                     pass
                 raise
-        os.replace(part, dest)
-        return [dest]
+        return [(part, dest)]
 
-    def _download_ytdlp(self, media: Media, dest_base: str) -> list[str]:
+    def _download_ytdlp(self, media: Media, dest_base: str) -> list[tuple[str, str]]:
         import yt_dlp
         from yt_dlp.utils import DownloadError
 
@@ -663,6 +716,7 @@ class ProfileDownloader:
             if self._should_cancel():
                 raise Cancelled()
 
+        is_reddit = _is_reddit_url(media.url)
         opts = {
             "outtmpl": os.path.join(work, "%(autonumber)03d.%(ext)s"),
             "quiet": not o.verbose,
@@ -677,7 +731,7 @@ class ProfileDownloader:
             "progress_hooks": [hook],
             "postprocessor_hooks": [hook],
         }
-        if "redd" in media.url:
+        if is_reddit:
             opts["http_headers"] = {"User-Agent": USER_AGENT}
         if not o.verbose:
             opts["logger"] = _QuietLogger()   # errors are reported by us instead
@@ -686,7 +740,7 @@ class ProfileDownloader:
             opts["allowed_extractors"] = ["default", "-generic"]
         if o.cookies:
             opts["cookiefile"] = o.cookies
-        elif "redd" in media.url and self._reddit and self._reddit.cookies is not None:
+        elif is_reddit and self._reddit and self._reddit.cookies is not None:
             # Reddit videos need the same login as the listing. yt-dlp rewrites its cookie
             # file, so it gets a copy.
             jar_copy = os.path.join(work, "reddit-cookies.txt")
@@ -716,8 +770,9 @@ class ProfileDownloader:
             for i, name in enumerate(names, 1):
                 suffix = f"_{i:02d}" if len(names) > 1 else ""
                 dest = dest_base + suffix + _ext_of(name)
-                shutil.move(os.path.join(work, name), dest)   # work dir may be on another disk
-                out.append(dest)
+                part = dest + ".part"
+                shutil.move(os.path.join(work, name), part)   # stage as .part before dedupe + atomic rename
+                out.append((part, dest))
             return out
         finally:
             shutil.rmtree(work, ignore_errors=True)
