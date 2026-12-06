@@ -19,7 +19,7 @@ import { Progress } from '@/components/ui/progress';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
   fetchLibraryFolders, createLibraryFolder, uploadFile, startUrlDownload,
-  fetchDownloadJobs, cancelDownloadJob, type DownloadJob,
+  fetchDownloadJobs, cancelDownloadJob, type DownloadJob, type RedditMediaType,
   fetchRedditLogin, saveRedditLogin, removeRedditLogin, type RedditLogin,
 } from '@/lib/api-client';
 
@@ -333,6 +333,10 @@ function RedditLoginControl() {
 
 function RedditJobRow({ job, running, onCancel }: { job: DownloadJob; running: boolean; onCancel: () => void }) {
   const r = job.reddit!;
+  const filterTags = [
+    r.mediaType === 'videos' ? 'videos only' : r.mediaType === 'images' ? 'photos only' : '',
+    r.maxAgeDays ? `last ${r.maxAgeDays}d` : '',
+  ].filter(Boolean).join(' · ');
   const notes = [
     r.alreadyDownloaded ? `${r.alreadyDownloaded.toLocaleString()} posts already downloaded` : '',
     r.duplicates ? `${plural(r.duplicates, 'duplicate')} skipped` : '',
@@ -343,7 +347,9 @@ function RedditJobRow({ job, running, onCancel }: { job: DownloadJob; running: b
       <UserRound className="h-4 w-4 text-muted-foreground shrink-0" />
       <div className="flex-1 min-w-0">
         <p className="text-xs truncate text-foreground" title={job.url}>
-          u/{r.user} <span className="text-muted-foreground">→ {folderLabel(job.folder)}</span>
+          u/{r.user}{' '}
+          {filterTags && <span className="text-[10px] text-primary font-medium">({filterTags}) </span>}
+          <span className="text-muted-foreground">→ {folderLabel(job.folder)}</span>
         </p>
         {job.status === 'queued' && <p className="text-[10px] text-muted-foreground">Waiting…</p>}
         {running && job.status !== 'queued' && (
@@ -584,20 +590,53 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
     };
   }, [activeJobs, refreshJobs]);
 
-  const handleDownload = async () => {
+  const [redditPromptOpen, setRedditPromptOpen] = useState(false);
+  const [redditRangeMode, setRedditRangeMode] = useState<'all' | 'days'>('all');
+  const [redditDays, setRedditDays] = useState('30');
+  const [redditMediaType, setRedditMediaType] = useState<RedditMediaType>('all');
+
+  const startDownload = async (opts?: { maxAgeDays?: number | null; mediaType?: RedditMediaType }) => {
     const link = url.trim();
     if (!link || submitting) return;
     setSubmitting(true);
     try {
-      const job = await startUrlDownload(link, folder, userSubfolder);
+      const job = await startUrlDownload(link, folder, {
+        userSubfolder,
+        maxAgeDays: opts?.maxAgeDays ?? null,
+        mediaType: opts?.mediaType ?? 'all',
+      });
       jobStatus.current.set(job.id, job.status);
       setJobs((prev) => [job, ...prev]);
       setUrl('');
+      setRedditPromptOpen(false);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Could not start download');
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleDownload = () => {
+    const link = url.trim();
+    if (!link || submitting) return;
+    if (redditUser) {
+      setRedditPromptOpen(true);
+      return;
+    }
+    startDownload();
+  };
+
+  const handleConfirmRedditDownload = () => {
+    let maxAgeDays: number | null = null;
+    if (redditRangeMode === 'days') {
+      const parsed = Math.floor(Number(redditDays));
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 36500) {
+        toast.error('Enter a valid number of days (1 or more)');
+        return;
+      }
+      maxAgeDays = parsed;
+    }
+    startDownload({ maxAgeDays, mediaType: redditMediaType });
   };
 
   const handleCancelJob = async (job: DownloadJob) => {
@@ -746,13 +785,13 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
               />
               <Button onClick={handleDownload} disabled={!url.trim() || submitting} className="h-9 gap-1.5 shrink-0">
                 {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : redditUser ? <UserRound className="h-3.5 w-3.5" /> : <Link2 className="h-3.5 w-3.5" />}
-                {redditUser ? 'Download all' : 'Download'}
+                {redditUser ? 'Download…' : 'Download'}
               </Button>
             </div>
             {redditUser ? (
               <div className="-mt-1 rounded-md bg-primary/10 px-2 py-1.5 space-y-1.5">
                 <p className="text-[11px] text-foreground">
-                  Reddit profile: every photo and video <span className="font-medium">u/{redditUser}</span> has posted
+                  Reddit profile: media <span className="font-medium">u/{redditUser}</span> has posted
                   is saved into {userSubfolder
                     ? <>a <span className="font-medium">{redditUser}</span> folder inside “{folderLabel(folder)}”</>
                     : <>“{folderLabel(folder)}”</>}.
@@ -819,6 +858,138 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
             )}
           </TabsContent>
         </Tabs>
+
+        {/* Reddit profile options prompt */}
+        <Dialog open={redditPromptOpen} onOpenChange={setRedditPromptOpen}>
+          <DialogContent className="sm:max-w-md gap-4">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <UserRound className="h-4 w-4 text-primary" />
+                Download u/{redditUser}
+              </DialogTitle>
+              <DialogDescription>
+                Choose how far back to fetch posts and which media types to include.
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-4">
+              {/* Time window */}
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-foreground">Post age</label>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setRedditRangeMode('all')}
+                    className={cn(
+                      'px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors',
+                      redditRangeMode === 'all'
+                        ? 'border-primary bg-primary/10 text-primary'
+                        : 'border-border bg-background text-muted-foreground hover:text-foreground hover:bg-secondary/50',
+                    )}
+                  >
+                    All time
+                  </button>
+                  {[7, 30, 90, 365].map((preset) => {
+                    const active = redditRangeMode === 'days' && Number(redditDays) === preset;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          setRedditRangeMode('days');
+                          setRedditDays(String(preset));
+                        }}
+                        className={cn(
+                          'px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors',
+                          active
+                            ? 'border-primary bg-primary/10 text-primary'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground hover:bg-secondary/50',
+                        )}
+                      >
+                        Last {preset}d
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => setRedditRangeMode('days')}
+                    className={cn(
+                      'px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors',
+                      redditRangeMode === 'days' && ![7, 30, 90, 365].includes(Number(redditDays))
+                        ? 'border-primary bg-primary/10 text-primary'
+                        : 'border-border bg-background text-muted-foreground hover:text-foreground hover:bg-secondary/50',
+                    )}
+                  >
+                    Custom
+                  </button>
+                </div>
+
+                {redditRangeMode === 'days' && (
+                  <div className="flex items-center gap-2 pt-1 fade-in">
+                    <span className="text-xs text-muted-foreground">Only posts from the most recent</span>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={36500}
+                      value={redditDays}
+                      onChange={(e) => setRedditDays(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && handleConfirmRedditDownload()}
+                      className="w-20 h-8 text-xs text-center tabular-nums"
+                      autoFocus
+                    />
+                    <span className="text-xs text-muted-foreground">days</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Media type */}
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-foreground">Media to download</label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {([
+                    { id: 'all', label: 'All media', icon: Upload },
+                    { id: 'videos', label: 'Videos only', icon: Film },
+                    { id: 'images', label: 'Photos only', icon: ImageIcon },
+                  ] as const).map(({ id, label, icon: Icon }) => {
+                    const active = redditMediaType === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setRedditMediaType(id)}
+                        className={cn(
+                          'flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-md text-xs font-medium border transition-colors',
+                          active
+                            ? 'border-primary bg-primary/10 text-primary'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground hover:bg-secondary/50',
+                        )}
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0" />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <p className="text-[11px] text-muted-foreground">
+                Saving into {userSubfolder
+                  ? <><span className="font-medium text-foreground">{redditUser}</span> inside “{folderLabel(folder)}”</>
+                  : <span className="font-medium text-foreground">“{folderLabel(folder)}”</span>}.
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" size="sm" onClick={() => setRedditPromptOpen(false)} disabled={submitting}>
+                Cancel
+              </Button>
+              <Button size="sm" onClick={handleConfirmRedditDownload} disabled={submitting} className="gap-1.5">
+                {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <UserRound className="h-3.5 w-3.5" />}
+                Start download
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
       </DialogContent>
     </Dialog>
   );
