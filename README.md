@@ -30,6 +30,7 @@ A self-hosted photo and video management application designed for **Unraid** and
 - **Trash / Recycle Bin** — Soft-delete with auto-purge after 30 days
 - **Upload** — Add photos and videos from any device straight into your library folders (drag & drop, any file size, streamed to disk), pick the destination folder or create a new one; files are indexed immediately
 - **Download from a link** — Paste a YouTube link (or one from the many other sites [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports, or a direct link to a photo/video) and it is downloaded as MP4 into the folder you choose, with live progress
+- **Download a Reddit profile** — Paste a Reddit profile link into Upload → From link and every photo and video that user has posted (galleries, Reddit videos, Imgur, Redgifs, YouTube and other links via yt-dlp) is saved into a folder named after them (or straight into a folder you choose); crossposts, reposts and anything already in your library are skipped, and running it again gets only new posts. Also available as a command-line script — see [Downloading a Reddit profile](#downloading-a-reddit-profile)
 - **PWA Support** — Installable as a Progressive Web App with offline thumbnail caching via Service Worker
 - **Mobile Friendly** — Responsive minimalist dark theme with bottom navigation and iOS-aware layout
 
@@ -170,7 +171,9 @@ All configuration is done via environment variables:
 | `CONVERT_DIR` | `/data/converted` | Converted image cache directory |
 | `TRASH_DIR` | `/data/trash` | Trash/recycle bin directory |
 | `UPLOAD_TMP_DIR` | `/data/transcoded/_downloads` | Where link downloads are assembled before being moved into the library |
-| `IMGVAULT_MAX_DOWNLOADS` | `2` | How many link downloads run at the same time |
+| `IMGVAULT_MAX_DOWNLOADS` | `2` | How many link downloads run at the same time (a Reddit profile counts as one) |
+| `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` | – | Optional Reddit app credentials, if Reddit blocks anonymous profile downloads |
+| `REDDIT_USERNAME` / `REDDIT_PASSWORD` | – | Optional, with the above: see NSFW posts as your account does |
 | `IMGVAULT_IDLE_MINUTES` | `30` | Sign-in ends after this long without using the app |
 | `IMGVAULT_REMEMBER_DAYS` | `30` | The same, when "Keep me signed in" is ticked |
 
@@ -194,8 +197,36 @@ Click **Upload** in the top bar. The destination defaults to the folder you're v
 
 - **Files** — drag & drop or browse. Files of any size are streamed straight to disk (no size limit in the bundled nginx). A name that's already taken gets ` (1)`, ` (2)`, … added; nothing is ever overwritten. The file's own modified date is kept, so photos without EXIF dates still land on the right day in the timeline.
 - **From link** — paste a link and ImgVault downloads it with yt-dlp, preferring H.264/AAC MP4 so it plays in every browser. The file gets the video's publish date. Downloads continue if you close the window.
+- **Reddit profile** — paste a profile link (`reddit.com/user/name`) under **From link** to download everything that user has posted; see below.
 - The photos folder (`/data/photos`) must be mapped **read-write** for uploads.
 - Sites like YouTube change often and yt-dlp is updated to keep up; it isn't pinned, so rebuilding / pulling a new image picks up the latest version. If YouTube downloads start failing, update the container first.
+
+### Downloading a Reddit profile
+
+ImgVault can download every photo and video a Reddit user has submitted. Images and galleries are fetched directly at original quality; Reddit-hosted videos and links to other sites (Redgifs, Imgur albums, YouTube, Streamable, …) are handed to yt-dlp, which also merges Reddit's separate audio track. Text posts and links to articles are skipped.
+
+**In the app:** open **Upload → From link**, pick a folder and paste the profile link (`https://www.reddit.com/user/SomeUser`). The button changes to **Download all**. Everything goes into a `SomeUser` folder inside the folder you picked (an existing folder for that user is reused, whatever its capitals); untick **Put them in a folder named after the user** to save straight into the folder you picked instead, e.g. one you've set up yourself. Each file shows up in the library as soon as it's saved. The job lists files saved and posts checked as it goes; you can close the dialog, or stop the job and continue later. Download the same profile into the same folder again to pick up only new posts.
+
+**Duplicates** are kept out in three ways:
+
+- **Posts already downloaded** into that folder are skipped. Each folder keeps a hidden `.reddit-archive.txt` listing what it has.
+- **Crossposts and repeat posts** of the same upload or link are downloaded only once, even across different users saved into the same folder.
+- **Files already in your library** are not kept: after each download, the file is compared byte for byte with every library file of the same size (and with the destination folder). A match is deleted at once and counted as a duplicate. This also catches the same picture uploaded again in a new post. Only exact copies count; re-compressed or resized versions still come through, and the **Similar Photos** section of Cleanup finds those.
+
+**From the command line:** `scripts/reddit_download.py` does the same with more options. It's included in the image, so on Unraid you can save straight into the library:
+
+```bash
+docker exec -it imgvault python /app/scripts/reddit_download.py SomeUser -o /data/photos/Reddit/SomeUser
+```
+
+Then run a **Quick Reindex** to see the files (the app does this for you). Outside Docker you need Python 3.9+, `pip install yt-dlp` and ffmpeg.
+
+- Accepts `SomeUser`, `u/SomeUser` or a profile link.
+- Files are named `YYYY-MM-DD_Title_postid.ext` (galleries get `_01`, `_02`, …) and dated to the post, so they land on the right day in the timeline.
+- The script writes straight into the `-o` folder and skips duplicates the same way, except that it compares new files with that folder only, not the whole library.
+- Finished posts are recorded in `.reddit-archive.txt` in the output folder, so running it again only downloads new posts. Add `--update` to stop at the first post already downloaded (handy for a scheduled User Script); posts that failed are retried next time.
+- Other options: `--dry-run` (just list the media), `--limit N`, `--no-images`, `--no-videos`, `--sort top --time all` (Reddit only lists about 1000 posts per sort order, so this reaches older ones), `--cookies FILE` for age-restricted videos, `-v` for yt-dlp output. See `--help`.
+- If Reddit answers **403**, it is blocking anonymous access: create a free *script* app at <https://www.reddit.com/prefs/apps> and set its id and secret as the container variables `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` (used by both the app and the script). Add `REDDIT_USERNAME` / `REDDIT_PASSWORD` to see NSFW posts the way your account does.
 
 ---
 
@@ -260,7 +291,7 @@ All endpoints are prefixed with `/api/`.
 | `GET` | `/api/upload/folders` | All folders in the library on disk, including empty ones |
 | `POST` | `/api/upload/folders` | Create a folder (`{"parent": "Trips", "name": "Summer"}`) |
 | `POST` | `/api/upload?filename=…&folder=…&last_modified=…` | Upload one file; the request body is the raw file |
-| `POST` | `/api/upload/url` | Download from a link with yt-dlp (`{"url": "…", "folder": "…"}`); returns a job |
+| `POST` | `/api/upload/url` | Download from a link with yt-dlp (`{"url": "…", "folder": "…"}`); returns a job. A Reddit profile link downloads everything the user posted into `folder/username` (job has `kind: "reddit"` and live counts in `reddit`) |
 | `GET` | `/api/upload/jobs` | List link downloads and their progress |
 | `GET` | `/api/upload/jobs/{id}` | One download's progress |
 | `DELETE` | `/api/upload/jobs/{id}` | Cancel a running download, or dismiss a finished one |

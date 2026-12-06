@@ -30,6 +30,9 @@ COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/ .
 
+# ---- Helper scripts (e.g. reddit_download.py, run with docker exec) ----
+COPY scripts/ /app/scripts/
+
 # ---- Frontend static files ----
 COPY --from=frontend /app/dist /usr/share/nginx/html
 

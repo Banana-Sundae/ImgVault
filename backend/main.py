@@ -15,12 +15,13 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 import auth
 import uploads
+import reddit_dl
 
 from database import (
     init_db, upsert_photo, upsert_photos_batch, search_photos, get_folder_tree, get_photo_by_id,
     get_stats, remove_missing_photos, get_indexed_hashes, get_indexed_paths, remove_photos_by_paths,
     get_map_photos, get_map_clusters, get_map_countries, get_map_cities,
-    get_duplicate_photos, delete_photos_by_ids,
+    get_duplicate_photos, delete_photos_by_ids, get_paths_by_size,
     add_to_trash, get_trash_items, get_trash_item_by_id, remove_from_trash, purge_expired_trash,
     get_cleanup_data,
     create_album, get_albums, get_album_by_id, update_album, delete_album,
@@ -1243,7 +1244,22 @@ def _index_uploaded_file(abs_path: str) -> Optional[str]:
     return result["id"]
 
 
-download_manager = uploads.DownloadManager(on_file_ready=_index_uploaded_file)
+def _find_library_copy(abs_path: str) -> Optional[str]:
+    """Path of an indexed file with exactly the same content as abs_path, if there is one.
+    Only files of the same size are read, so this stays fast on big libraries."""
+    rel_self = os.path.relpath(abs_path, PHOTOS_DIR).replace(os.sep, "/")
+    for rel in get_paths_by_size(os.path.getsize(abs_path)):
+        if rel == rel_self:
+            continue
+        other = os.path.join(PHOTOS_DIR, rel)
+        if os.path.isfile(other) and reddit_dl.same_content(abs_path, other):
+            return rel
+    return None
+
+
+download_manager = uploads.DownloadManager(
+    on_file_ready=_index_uploaded_file, find_library_copy=_find_library_copy,
+)
 
 
 def _bad_request(e: Exception):
@@ -1334,14 +1350,18 @@ async def upload_file(
 class UrlUploadRequest(BaseModel):
     url: str
     folder: Optional[str] = None
+    # Reddit profile links only: save into a subfolder named after the user (default),
+    # or straight into `folder`
+    user_subfolder: bool = True
 
 
 @app.post("/api/upload/url")
 def upload_from_url(req: UrlUploadRequest):
     """Download a video (YouTube and the many other sites yt-dlp supports) or a direct
-    link to a photo/video into the library. Returns a job to poll."""
+    link to a photo/video into the library. A Reddit profile link downloads every photo
+    and video that user has posted, into a subfolder named after them. Returns a job to poll."""
     try:
-        job = download_manager.start(req.url, req.folder)
+        job = download_manager.start(req.url, req.folder, user_subfolder=req.user_subfolder)
     except uploads.UploadError as e:
         _bad_request(e)
     return job.to_dict()

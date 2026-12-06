@@ -95,6 +95,7 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_country ON photos(country)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_city ON photos(city)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_indexed_at ON photos(indexed_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_file_size ON photos(file_size)")
 
     # Albums tables
     conn.executescript("""
@@ -365,6 +366,14 @@ def get_indexed_hashes() -> dict[str, str]:
     rows = conn.execute("SELECT path, file_hash FROM photos").fetchall()
     conn.close()
     return {row["path"]: row["file_hash"] for row in rows}
+
+
+def get_paths_by_size(size: int) -> list[str]:
+    """Paths of indexed files with exactly this size (candidates for a duplicate check)."""
+    conn = get_db()
+    rows = conn.execute("SELECT path FROM photos WHERE file_size = ?", (size,)).fetchall()
+    conn.close()
+    return [row["path"] for row in rows]
 
 
 def get_indexed_paths() -> set[str]:
