@@ -1,5 +1,5 @@
 import { useEffect, useCallback, useState, useRef } from 'react';
-import { X, MapPin, Camera, Clock, Maximize2, Trash2, ChevronLeft, ChevronRight, Info, ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
+import { X, MapPin, Camera, Clock, Maximize2, Minimize2, Trash2, ChevronLeft, ChevronRight, Info, ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useImageZoom } from '@/hooks/use-image-zoom';
 import type { Photo } from '@/lib/mock-data';
@@ -31,11 +31,102 @@ function formatDateTime(dateStr: string) {
 
 const SWIPE_THRESHOLD = 50;
 const SWIPE_DOWN_THRESHOLD = 100;
+const CHROME_HIDE_MS = 2500;
+
+type FullscreenDoc = Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => Promise<void> | void };
+type FullscreenEl = HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void };
+
+function fullscreenElement(): Element | null {
+  const d = document as FullscreenDoc;
+  return d.fullscreenElement ?? d.webkitFullscreenElement ?? null;
+}
+
+async function requestElementFullscreen(el: HTMLElement): Promise<boolean> {
+  const e = el as FullscreenEl;
+  try {
+    if (e.requestFullscreen) { await e.requestFullscreen(); return true; }
+    if (e.webkitRequestFullscreen) { await e.webkitRequestFullscreen(); return true; }
+  } catch { /* not allowed (e.g. iPhone) — fall back to filling the window */ }
+  return false;
+}
+
+async function exitDocumentFullscreen() {
+  const d = document as FullscreenDoc;
+  if (!fullscreenElement()) return;
+  try {
+    if (d.exitFullscreen) await d.exitFullscreen();
+    else await d.webkitExitFullscreen?.();
+  } catch { /* already left */ }
+}
 
 export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDelete }: PhotoViewerProps) {
   const [loaded, setLoaded] = useState(false);
   const [showInfo, setShowInfo] = useState(false);
   const thumbStripRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  // Fullscreen covers the whole viewer (not just the <video>), so swiping, the arrows and
+  // the keyboard keep working while moving between items. Where the browser can't make
+  // an element fullscreen (iPhone), the viewer still switches to an edge-to-edge mode.
+  const [fullscreen, setFullscreen] = useState(false);
+  const [chromeVisible, setChromeVisible] = useState(true);
+  const hideTimer = useRef<ReturnType<typeof setTimeout>>();
+
+  const showChrome = useCallback(() => {
+    setChromeVisible(true);
+    if (hideTimer.current) clearTimeout(hideTimer.current);
+    hideTimer.current = setTimeout(() => setChromeVisible(false), CHROME_HIDE_MS);
+  }, []);
+
+  const enterFullscreen = useCallback(async () => {
+    setShowInfo(false);
+    setFullscreen(true);
+    showChrome();
+    if (rootRef.current && fullscreenElement() !== rootRef.current) {
+      await exitDocumentFullscreen(); // e.g. the video itself is fullscreen
+      await requestElementFullscreen(rootRef.current);
+    }
+  }, [showChrome]);
+
+  const exitFullscreen = useCallback(() => {
+    setFullscreen(false);
+    setChromeVisible(true);
+    if (hideTimer.current) clearTimeout(hideTimer.current);
+    exitDocumentFullscreen();
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    if (fullscreen) exitFullscreen(); else enterFullscreen();
+  }, [fullscreen, enterFullscreen, exitFullscreen]);
+
+  useEffect(() => {
+    const onChange = () => {
+      const el = fullscreenElement();
+      if (!el) {
+        // Left browser fullscreen (Esc, system gesture): leave our mode too
+        setFullscreen(false);
+        setChromeVisible(true);
+      } else if (el.tagName === 'VIDEO' && rootRef.current) {
+        // The browser's own video fullscreen (e.g. Firefox's button): swap it for the
+        // viewer's, which keeps navigation. If that isn't allowed, the native one stays.
+        exitDocumentFullscreen().then(() => {
+          if (rootRef.current) requestElementFullscreen(rootRef.current).then((ok) => { if (ok) { setFullscreen(true); showChrome(); } });
+        });
+      }
+    };
+    document.addEventListener('fullscreenchange', onChange);
+    document.addEventListener('webkitfullscreenchange', onChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onChange);
+      document.removeEventListener('webkitfullscreenchange', onChange);
+    };
+  }, [showChrome]);
+
+  // Leaving the viewer always leaves fullscreen
+  useEffect(() => () => {
+    if (hideTimer.current) clearTimeout(hideTimer.current);
+    if (fullscreenElement() === rootRef.current) exitDocumentFullscreen();
+  }, []);
 
   const { containerRef, zoom, isZoomed, resetZoom, imageStyle, handlers: zoomHandlers } = useImageZoom();
 
@@ -78,20 +169,23 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (isZoomed) { resetZoom(); } else { onClose(); }
+        if (isZoomed) { resetZoom(); } else if (fullscreen) { exitFullscreen(); } else { onClose(); }
       }
+      if (e.key === 'f') toggleFullscreen();
       if (!isZoomed) {
         if (e.key === 'ArrowLeft') goPrev();
         if (e.key === 'ArrowRight') goNext();
       }
-      if (e.key === 'i') setShowInfo((s) => !s);
+      if (e.key === 'i' && !fullscreen) setShowInfo((s) => !s);
+      if (fullscreen) showChrome();
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [onClose, goPrev, goNext, isZoomed, resetZoom]);
+  }, [onClose, goPrev, goNext, isZoomed, resetZoom, fullscreen, exitFullscreen, toggleFullscreen, showChrome]);
 
   // Touch handlers for swipe — only when NOT zoomed
   const handleTouchStart = (e: React.TouchEvent) => {
+    if (fullscreen) showChrome();
     if (isZoomed || e.touches.length > 1) return;
     touchStart.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
     swipeDirection.current = null;
@@ -122,7 +216,7 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
       if (swipeOffset < -SWIPE_THRESHOLD && hasNext) goNext();
       else if (swipeOffset > SWIPE_THRESHOLD && hasPrev) goPrev();
     } else if (swipeDirection.current === 'vertical') {
-      if (swipeY > SWIPE_DOWN_THRESHOLD) onClose();
+      if (swipeY > SWIPE_DOWN_THRESHOLD) { if (fullscreen) exitFullscreen(); else onClose(); }
     }
     setSwipeOffset(0);
     setSwipeY(0);
@@ -143,13 +237,41 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-overlay/95 backdrop-blur-sm fade-in"
+      ref={rootRef}
+      className={cn(
+        'fixed inset-0 z-50 flex flex-col fade-in',
+        fullscreen ? 'bg-black' : 'bg-overlay/95 backdrop-blur-sm',
+        fullscreen && !chromeVisible && 'cursor-none',
+      )}
       style={{ opacity: 1 - dismissProgress * 0.5 }}
-      onClick={isZoomed ? undefined : onClose}
+      onClick={isZoomed || fullscreen ? undefined : onClose}
+      onMouseMove={fullscreen ? showChrome : undefined}
     >
+      {/* Fullscreen overlay: exit + counter, fades out when idle */}
+      {fullscreen && (
+        <div
+          className={cn(
+            'absolute top-0 inset-x-0 z-20 flex items-center justify-between px-2 sm:px-4 pb-6 bg-gradient-to-b from-black/60 to-transparent transition-opacity duration-300',
+            chromeVisible ? 'opacity-100' : 'opacity-0 pointer-events-none',
+          )}
+          style={{ paddingTop: 'max(0.5rem, env(safe-area-inset-top))' }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            onClick={exitFullscreen}
+            className="p-2.5 rounded-full text-white/80 hover:text-white hover:bg-white/10 transition-colors active:scale-95"
+            aria-label="Exit fullscreen"
+          >
+            <Minimize2 className="h-5 w-5" />
+          </button>
+          <span className="text-white/70 text-xs tabular-nums">{currentIndex + 1} / {photos.length}</span>
+          <span className="w-10" />
+        </div>
+      )}
+
       {/* Top bar */}
       <div
-        className="shrink-0 flex items-center justify-between px-2 sm:px-4 z-10"
+        className={cn('shrink-0 flex items-center justify-between px-2 sm:px-4 z-10', fullscreen && 'hidden')}
         style={{ paddingTop: 'max(0.5rem, env(safe-area-inset-top))' }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -187,6 +309,14 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
             </button>
           )}
           <button
+            onClick={enterFullscreen}
+            className="p-2.5 rounded-full text-white/60 hover:text-white hover:bg-white/10 transition-colors active:scale-95"
+            aria-label="Fullscreen"
+            title="Fullscreen (F)"
+          >
+            <Maximize2 className="h-4.5 w-4.5" />
+          </button>
+          <button
             onClick={() => setShowInfo(!showInfo)}
             className={cn(
               'p-2.5 rounded-full transition-colors active:scale-95',
@@ -211,7 +341,12 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
         {hasPrev && !isZoomed && (
           <button
             onClick={goPrev}
-            className="hidden sm:flex absolute left-2 top-1/2 -translate-y-1/2 z-10 w-10 h-10 items-center justify-center rounded-full bg-black/40 text-white/80 hover:bg-black/60 hover:text-white transition-all active:scale-95"
+            className={cn(
+              'absolute left-2 sm:left-4 top-1/2 -translate-y-1/2 z-30 w-10 h-10 sm:w-12 sm:h-12 items-center justify-center rounded-full bg-black/40 text-white/80 hover:bg-black/60 hover:text-white transition-all active:scale-95',
+              // In fullscreen: only for mouse/trackpad (touch swipes), and hidden when idle
+              fullscreen ? 'hidden pointer-fine:flex' : 'hidden sm:flex',
+              fullscreen && !chromeVisible && 'opacity-0 pointer-events-none',
+            )}
             aria-label="Previous"
           >
             <ChevronLeft className="h-5 w-5" />
@@ -220,7 +355,12 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
         {hasNext && !isZoomed && (
           <button
             onClick={goNext}
-            className="hidden sm:flex absolute right-2 top-1/2 -translate-y-1/2 z-10 w-10 h-10 items-center justify-center rounded-full bg-black/40 text-white/80 hover:bg-black/60 hover:text-white transition-all active:scale-95"
+            className={cn(
+              'absolute right-2 sm:right-4 top-1/2 -translate-y-1/2 z-30 w-10 h-10 sm:w-12 sm:h-12 items-center justify-center rounded-full bg-black/40 text-white/80 hover:bg-black/60 hover:text-white transition-all active:scale-95',
+              // In fullscreen: only for mouse/trackpad (touch swipes), and hidden when idle
+              fullscreen ? 'hidden pointer-fine:flex' : 'hidden sm:flex',
+              fullscreen && !chromeVisible && 'opacity-0 pointer-events-none',
+            )}
             aria-label="Next"
           >
             <ChevronRight className="h-5 w-5" />
@@ -231,7 +371,8 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
         <div
           ref={containerRef}
           className={cn(
-            'flex-1 flex items-center justify-center p-2 sm:p-12 transition-all duration-300 overflow-hidden',
+            'flex-1 flex items-center justify-center transition-all duration-300 overflow-hidden',
+            fullscreen ? 'p-0' : 'p-2 sm:p-12',
             showInfo && 'lg:mr-72',
           )}
           style={{
@@ -254,12 +395,17 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
               key={photo.id}
               src={photo.fullUrl}
               controls
+              // Our fullscreen button replaces the browser's, so navigation keeps working
+              controlsList="nofullscreen"
               autoPlay
+              loop
               playsInline
+              onDoubleClick={toggleFullscreen}
               x-webkit-airplay="allow"
               onLoadedData={() => setLoaded(true)}
               className={cn(
-                'max-w-full max-h-full rounded-sm transition-all duration-500',
+                'max-w-full max-h-full transition-all duration-500',
+                fullscreen ? 'w-full h-full object-contain' : 'rounded-sm',
                 loaded ? 'opacity-100 scale-100' : 'opacity-0 scale-[0.97]',
               )}
             />
@@ -269,7 +415,8 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
               alt={photo.filename}
               onLoad={() => setLoaded(true)}
               className={cn(
-                'max-w-full max-h-full object-contain rounded-sm select-none',
+                'max-w-full max-h-full object-contain select-none',
+                fullscreen ? 'w-full h-full' : 'rounded-sm',
                 loaded ? 'opacity-100' : 'opacity-0',
               )}
               style={imageStyle}
@@ -404,7 +551,7 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
 
       {/* Thumbnail strip at bottom */}
       <div
-        className="shrink-0 bg-overlay/80 backdrop-blur-sm border-t border-white/10 py-1.5 sm:py-2 px-1 sm:px-2"
+        className={cn('shrink-0 bg-overlay/80 backdrop-blur-sm border-t border-white/10 py-1.5 sm:py-2 px-1 sm:px-2', fullscreen && 'hidden')}
         onClick={(e) => e.stopPropagation()}
       >
         <div
