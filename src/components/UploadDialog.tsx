@@ -20,6 +20,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import {
   fetchLibraryFolders, createLibraryFolder, uploadFile, startUrlDownload,
   fetchDownloadJobs, cancelDownloadJob, type DownloadJob,
+  fetchRedditLogin, saveRedditLogin, removeRedditLogin, type RedditLogin,
 } from '@/lib/api-client';
 
 // Keep in step with IMAGE_EXTENSIONS / VIDEO_EXTENSIONS in backend/indexer.py
@@ -201,6 +202,100 @@ function StatusIcon({ status }: { status: ItemStatus | DownloadJob['status'] }) 
     return <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />;
   }
   return null;
+}
+
+// ── Reddit login ──────────────────────────────────────────────────
+
+/**
+ * Reddit blocks most downloads without a login, and new API apps need Reddit's approval,
+ * so we sign in with cookies exported from the user's own browser.
+ */
+function RedditLoginControl() {
+  const [login, setLogin] = useState<RedditLogin | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => { fetchRedditLogin().then(setLogin).catch(() => setLogin(null)); }, []);
+
+  const handleFile = async (file: File) => {
+    setBusy(true);
+    try {
+      const next = await saveRedditLogin(file);
+      setLogin(next);
+      setShowHelp(false);
+      toast.success(next.user ? `Signed in to Reddit as u/${next.user}` : 'Reddit login saved');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not save the Reddit login');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemove = async () => {
+    setBusy(true);
+    try {
+      setLogin(await removeRedditLogin());
+      toast.success('Reddit login removed');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not remove the Reddit login');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!login) return null;
+  if (login.usingApiApp) {
+    return <p className="text-[11px] text-muted-foreground">Signed in to Reddit with the app set in the container settings.</p>;
+  }
+
+  return (
+    <div className="space-y-1.5 border-t border-border/60 pt-1.5">
+      <div className="flex items-center gap-2 text-[11px]">
+        {login.signedIn ? (
+          <span className="flex items-center gap-1.5 text-foreground min-w-0">
+            <CheckCircle2 className="h-3.5 w-3.5 text-primary shrink-0" />
+            <span className="truncate">{login.user ? <>Signed in to Reddit as <span className="font-medium">u/{login.user}</span></> : 'Reddit login saved'}</span>
+          </span>
+        ) : (
+          <span className="text-muted-foreground">Not signed in to Reddit — it usually blocks downloads without a login.</span>
+        )}
+        <div className="flex-1" />
+        {busy && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground shrink-0" />}
+        <button type="button" className="text-primary hover:underline shrink-0" disabled={busy} onClick={() => inputRef.current?.click()}>
+          {login.signedIn ? 'Change' : 'Sign in…'}
+        </button>
+        {login.signedIn && (
+          <button type="button" className="text-muted-foreground hover:text-foreground hover:underline shrink-0" disabled={busy} onClick={handleRemove}>
+            Remove
+          </button>
+        )}
+        <button type="button" className="text-muted-foreground hover:text-foreground hover:underline shrink-0" onClick={() => setShowHelp((v) => !v)}>
+          How?
+        </button>
+      </div>
+      <input
+        ref={inputRef}
+        type="file"
+        accept=".txt,.json,text/plain,application/json"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) handleFile(file);
+          e.target.value = '';
+        }}
+      />
+      {showHelp && (
+        <ol className="text-[11px] text-muted-foreground list-decimal pl-4 space-y-0.5">
+          <li>In your browser, sign in on reddit.com.</li>
+          <li>Install a cookie export extension, e.g. “Get cookies.txt LOCALLY” or “Cookie-Editor”.</li>
+          <li>On reddit.com, export the cookies (cookies.txt or JSON) to a file.</li>
+          <li>Click <span className="text-foreground">Sign in…</span> and choose that file. It's checked with Reddit, then kept privately on the server.</li>
+          <li>The file is a login to your Reddit account: delete it from your computer afterwards. Signing out on reddit.com ends it.</li>
+        </ol>
+      )}
+    </div>
+  );
 }
 
 // ── Reddit profile job ────────────────────────────────────────────
@@ -616,6 +711,7 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
                   />
                   Put them in a folder named after the user
                 </label>
+                <RedditLoginControl />
               </div>
             ) : (
               <p className="text-[11px] text-muted-foreground -mt-1">

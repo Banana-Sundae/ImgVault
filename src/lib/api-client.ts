@@ -597,6 +597,33 @@ export async function startUrlDownload(
   });
 }
 
+/** Reddit login used for profile downloads: cookies exported from the user's browser. */
+export interface RedditLogin {
+  signedIn: boolean;
+  /** Account name, when Reddit could be asked at the time the cookies were saved */
+  user: string | null;
+  savedAt: string | null;
+  /** REDDIT_CLIENT_ID / _SECRET are set on the container; they are used instead of cookies */
+  usingApiApp: boolean;
+}
+
+export async function fetchRedditLogin(): Promise<RedditLogin> {
+  return uploadApi(`${API_BASE}/reddit/login`);
+}
+
+/** Save a cookies export (cookies.txt or JSON). The server checks it with Reddit first. */
+export async function saveRedditLogin(file: File): Promise<RedditLogin> {
+  return uploadApi(`${API_BASE}/reddit/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: await file.text(),
+  });
+}
+
+export async function removeRedditLogin(): Promise<RedditLogin> {
+  return uploadApi(`${API_BASE}/reddit/login`, { method: 'DELETE' });
+}
+
 export async function fetchDownloadJobs(): Promise<DownloadJob[]> {
   if (!(await isApiAvailable())) return [];
   const res = await uploadApi<{ items: DownloadJob[] }>(`${API_BASE}/upload/jobs`);

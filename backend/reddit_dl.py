@@ -28,10 +28,12 @@ anywhere in the library) is not kept.
 Reddit limits a listing to about 1000 posts; use --sort top/controversial with
 --time all to reach older posts beyond that.
 
-Reddit blocks some anonymous requests. If you get "403 Blocked", create a free
-"script" app at https://www.reddit.com/prefs/apps and set REDDIT_CLIENT_ID and
-REDDIT_CLIENT_SECRET (plus REDDIT_USERNAME / REDDIT_PASSWORD to see NSFW posts
-the way your account does).
+Reddit blocks many anonymous requests. To download as your own Reddit account,
+export your reddit.com cookies from a browser where you're signed in (a
+cookies.txt or Cookie-Editor JSON export) and pass the file with --reddit-cookies
+(or REDDIT_COOKIES_FILE); in ImgVault, add it under Upload → From link. If you
+have API access, REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET (plus REDDIT_USERNAME /
+REDDIT_PASSWORD) are used instead.
 
 Requires Python 3.9+, yt-dlp (`pip install yt-dlp`) and ffmpeg.
 """
@@ -39,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.cookiejar
 import json
 import mimetypes
 import os
@@ -73,15 +76,124 @@ class RedditError(RuntimeError):
 
 # ── Reddit API ────────────────────────────────────────────────────
 
+# ── Signing in with browser cookies ──────────────────────────────
+
+LOGIN_COOKIES = ("reddit_session", "token_v2")
+
+
+class CookieError(ValueError):
+    pass
+
+
+def _is_reddit_domain(domain: str) -> bool:
+    d = domain.lower().lstrip(".")
+    return d == "reddit.com" or d.endswith(".reddit.com")
+
+
+def _make_cookie(name: str, value: str, domain: str, path: str = "/", secure: bool = True,
+                 expires: Optional[float] = None) -> http.cookiejar.Cookie:
+    exp = int(expires) if expires and float(expires) > 0 else None
+    return http.cookiejar.Cookie(
+        version=0, name=name, value=value, port=None, port_specified=False,
+        domain=domain, domain_specified=True, domain_initial_dot=domain.startswith("."),
+        path=path or "/", path_specified=True, secure=secure, expires=exp,
+        discard=exp is None, comment=None, comment_url=None, rest={},
+    )
+
+
+def parse_cookies(text: str) -> http.cookiejar.MozillaCookieJar:
+    """The reddit.com cookies from a browser export: Netscape cookies.txt (what "Get
+    cookies.txt" extensions and yt-dlp use) or a JSON list (Cookie-Editor, EditThisCookie)."""
+    jar = http.cookiejar.MozillaCookieJar()
+    text = (text or "").lstrip("\ufeff").strip()
+    if not text:
+        raise CookieError("The cookies file is empty")
+    if text[0] in "[{":
+        try:
+            data = json.loads(text)
+        except ValueError as e:
+            raise CookieError("The cookies file isn't valid JSON") from e
+        if isinstance(data, dict):
+            data = data.get("cookies", [data])
+        for c in data if isinstance(data, list) else []:
+            if not isinstance(c, dict) or not c.get("name") or not _is_reddit_domain(str(c.get("domain", ""))):
+                continue
+            jar.set_cookie(_make_cookie(
+                str(c["name"]), str(c.get("value", "")), str(c["domain"]), str(c.get("path") or "/"),
+                bool(c.get("secure", True)), c.get("expirationDate") or c.get("expires"),
+            ))
+    else:
+        for line in text.splitlines():
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
+            elif line.startswith("#") or not line.strip():
+                continue
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) < 7 or not _is_reddit_domain(parts[0]):
+                continue
+            domain, _flag, path, secure, expires, name, value = parts[:7]
+            try:
+                exp = float(expires) if expires else None
+            except ValueError:
+                exp = None
+            jar.set_cookie(_make_cookie(name, value, domain, path, secure.upper() == "TRUE", exp))
+    if not any(True for _ in jar):
+        raise CookieError("No reddit.com cookies in that file. Export the cookies while on reddit.com.")
+    return jar
+
+
+def has_login_cookie(jar: http.cookiejar.CookieJar) -> bool:
+    return any(c.name in LOGIN_COOKIES for c in jar)
+
+
+def load_cookies(path: str) -> http.cookiejar.MozillaCookieJar:
+    with open(path, encoding="utf-8", errors="replace") as f:
+        jar = parse_cookies(f.read())
+    jar.filename = path
+    return jar
+
+
 class Reddit:
-    """Reads listings from Reddit's JSON API, anonymously or with an app's OAuth token."""
+    """Reads listings from Reddit's JSON API: with an app's OAuth token, with a signed-in
+    browser's cookies, or anonymously (which Reddit often blocks)."""
 
     def __init__(self, client_id: str = "", client_secret: str = "",
-                 username: str = "", password: str = "", verbose: bool = False):
+                 username: str = "", password: str = "", verbose: bool = False,
+                 cookies: Optional[http.cookiejar.CookieJar] = None):
         self.verbose = verbose
         self.token: Optional[str] = None
+        self.cookies = cookies
         if client_id and client_secret:
             self.token = self._get_token(client_id, client_secret, username, password)
+        if self.cookies is not None and not any(c.name == "over18" for c in self.cookies):
+            self.cookies.set_cookie(_make_cookie("over18", "1", ".reddit.com"))
+        self._opener = urllib.request.build_opener(
+            *([urllib.request.HTTPCookieProcessor(self.cookies)] if self.cookies is not None else [])
+        )
+
+    def whoami(self) -> Optional[str]:
+        """The account name the cookies are signed in as, or None if they aren't."""
+        req = urllib.request.Request("https://www.reddit.com/api/me.json?raw_json=1",
+                                     headers={"User-Agent": USER_AGENT})
+        try:
+            with self._opener.open(req, timeout=20) as resp:
+                body = json.load(resp)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                return None
+            raise
+        data = body.get("data") if isinstance(body, dict) else None
+        return (data or {}).get("name") or None
+
+    def save_cookies(self) -> None:
+        """Write the cookies back to their file: Reddit refreshes the login cookie as it's
+        used, and keeping the fresh one keeps the login working longer."""
+        jar = self.cookies
+        if isinstance(jar, http.cookiejar.MozillaCookieJar) and jar.filename:
+            try:
+                jar.save(ignore_discard=True, ignore_expires=True)
+            except OSError:
+                pass
 
     def _get_token(self, cid: str, secret: str, username: str, password: str) -> str:
         if username and password:
@@ -110,12 +222,14 @@ class Reddit:
             headers = {"User-Agent": USER_AGENT, "Authorization": f"Bearer {self.token}"}
         else:
             url = f"https://www.reddit.com{path}.json?{urllib.parse.urlencode(params)}"
-            headers = {"User-Agent": USER_AGENT, "Cookie": "over18=1"}
+            headers = {"User-Agent": USER_AGENT}
+            if self.cookies is None:
+                headers["Cookie"] = "over18=1"
 
         for attempt in range(6):
             req = urllib.request.Request(url, headers=headers)
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                with self._opener.open(req, timeout=30) as resp:
                     self._respect_rate_limit(resp.headers)
                     return json.load(resp)
             except urllib.error.HTTPError as e:
@@ -126,12 +240,16 @@ class Reddit:
                     continue
                 if e.code == 404:
                     raise RedditError("User not found (or the account is suspended / deleted)") from e
-                if e.code == 403:
-                    hint = "" if self.token else (
-                        " Reddit may be blocking anonymous access: set REDDIT_CLIENT_ID and "
-                        "REDDIT_CLIENT_SECRET (see the top of this script)."
-                    )
-                    raise RedditError(f"Access denied (HTTP 403).{hint}") from e
+                if e.code in (401, 403):
+                    if self.token:
+                        hint = ""
+                    elif self.cookies is not None and has_login_cookie(self.cookies):
+                        hint = (" Reddit refused your login cookies; they may have expired. "
+                                "Export fresh ones from a browser where you're signed in.")
+                    else:
+                        hint = (" Reddit is blocking anonymous downloads: sign in with your "
+                                "browser's Reddit cookies.")
+                    raise RedditError(f"Access denied (HTTP {e.code}).{hint}") from e
                 raise RedditError(f"Reddit returned HTTP {e.code} for {path}") from e
             except urllib.error.URLError as e:
                 if attempt == 5:
@@ -295,11 +413,21 @@ def _ext_of(url: str) -> str:
 
 
 
-def reddit_from_env(verbose: bool = False) -> Reddit:
-    """Anonymous, or signed in with the app credentials in REDDIT_CLIENT_ID / _SECRET (etc.)."""
-    return Reddit(os.environ.get("REDDIT_CLIENT_ID", ""), os.environ.get("REDDIT_CLIENT_SECRET", ""),
-                  os.environ.get("REDDIT_USERNAME", ""), os.environ.get("REDDIT_PASSWORD", ""),
-                  verbose=verbose)
+def reddit_from_env(verbose: bool = False, cookies_file: Optional[str] = None) -> Reddit:
+    """Signed in with the app credentials in REDDIT_CLIENT_ID / _SECRET (etc.) if set, else
+    with the browser cookies in cookies_file or REDDIT_COOKIES_FILE, else anonymous."""
+    cid, secret = os.environ.get("REDDIT_CLIENT_ID", ""), os.environ.get("REDDIT_CLIENT_SECRET", "")
+    cookies = None
+    cookies_file = cookies_file or os.environ.get("REDDIT_COOKIES_FILE", "")
+    if not (cid and secret) and cookies_file:
+        try:
+            cookies = load_cookies(cookies_file)
+        except OSError as e:
+            raise RedditError(f"Can't read the Reddit cookies file: {e.strerror}") from e
+        except CookieError as e:
+            raise RedditError(f"Reddit cookies file: {e}") from e
+    return Reddit(cid, secret, os.environ.get("REDDIT_USERNAME", ""), os.environ.get("REDDIT_PASSWORD", ""),
+                  verbose=verbose, cookies=cookies)
 
 
 # ── Downloading ──────────────────────────────────────────────────
@@ -322,8 +450,9 @@ class Options:
     sort: str = "new"
     time_filter: str = "all"
     pause: float = 1.0           # seconds between Reddit page requests
-    cookies: Optional[str] = None
+    cookies: Optional[str] = None               # cookies.txt for yt-dlp (all sites)
     cookies_from_browser: Optional[str] = None
+    reddit_cookies: Optional[str] = None        # browser cookies to sign in to Reddit with
     verbose: bool = False
     dry_run: bool = False
     # Where yt-dlp assembles files before they are moved into place. Default: a hidden
@@ -386,7 +515,7 @@ class ProfileDownloader:
         if not o.dry_run:
             os.makedirs(self.out_dir, exist_ok=True)
         archive = self._archive = load_archive(self.archive_path)
-        reddit = self._reddit or reddit_from_env(o.verbose)
+        reddit = self._reddit = self._reddit or reddit_from_env(o.verbose, o.reddit_cookies)
         seen: set[str] = set()
 
         for post in reddit.submissions(self.user, o.sort, o.time_filter, o.pause):
@@ -426,6 +555,7 @@ class ProfileDownloader:
                 self._remember(post_id)
 
         self.current = None
+        reddit.save_cookies()
         return self.stats
 
     def _download_post(self, post: dict, media: list[Media]) -> bool:
@@ -556,6 +686,12 @@ class ProfileDownloader:
             opts["allowed_extractors"] = ["default", "-generic"]
         if o.cookies:
             opts["cookiefile"] = o.cookies
+        elif "redd" in media.url and self._reddit and self._reddit.cookies is not None:
+            # Reddit videos need the same login as the listing. yt-dlp rewrites its cookie
+            # file, so it gets a copy.
+            jar_copy = os.path.join(work, "reddit-cookies.txt")
+            http.cookiejar.MozillaCookieJar.save(self._reddit.cookies, jar_copy, ignore_discard=True, ignore_expires=True)
+            opts["cookiefile"] = jar_copy
         if o.cookies_from_browser:
             opts["cookiesfrombrowser"] = (o.cookies_from_browser,)
 
@@ -682,8 +818,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p = argparse.ArgumentParser(
         prog="reddit_download.py",
         description="Download every photo and video a Reddit user has posted.",
-        epilog="Set REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET (and optionally REDDIT_USERNAME / "
-               "REDDIT_PASSWORD) to use the official API if anonymous access is blocked.",
+        epilog="Reddit blocks many anonymous downloads: sign in with --reddit-cookies (or set "
+               "REDDIT_COOKIES_FILE). With API access, REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET are used instead.",
     )
     p.add_argument("user", help="username, u/username or profile link")
     p.add_argument("-o", "--output", help="folder to save into (default: ./reddit/USERNAME)")
@@ -698,6 +834,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--no-videos", action="store_true", help="skip anything that goes through yt-dlp")
     p.add_argument("--generic", action="store_true",
                    help="let yt-dlp try any web page, not just sites it knows (can grab unrelated embeds)")
+    p.add_argument("--reddit-cookies", metavar="FILE",
+                   help="sign in to Reddit with cookies exported from your browser (cookies.txt or JSON)")
     p.add_argument("--cookies", metavar="FILE", help="cookies.txt for yt-dlp (age-restricted / private videos)")
     p.add_argument("--cookies-from-browser", metavar="BROWSER", help="let yt-dlp read cookies from a browser")
     p.add_argument("--dry-run", action="store_true", help="list what would be downloaded, download nothing")
@@ -724,7 +862,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         images=not args.no_images, videos=not args.no_videos, generic=args.generic,
         update=args.update, limit=args.limit, sort=args.sort, time_filter=args.time,
         pause=args.pause, cookies=args.cookies, cookies_from_browser=args.cookies_from_browser,
-        verbose=args.verbose, dry_run=args.dry_run,
+        verbose=args.verbose, dry_run=args.dry_run, reddit_cookies=args.reddit_cookies,
     )
 
     def log(msg: str, is_error: bool = False) -> None:

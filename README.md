@@ -172,7 +172,8 @@ All configuration is done via environment variables:
 | `TRASH_DIR` | `/data/trash` | Trash/recycle bin directory |
 | `UPLOAD_TMP_DIR` | `/data/transcoded/_downloads` | Where link downloads are assembled before being moved into the library |
 | `IMGVAULT_MAX_DOWNLOADS` | `2` | How many link downloads run at the same time (a Reddit profile counts as one) |
-| `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` | – | Optional Reddit app credentials, if Reddit blocks anonymous profile downloads |
+| `REDDIT_COOKIES_FILE` | `reddit_cookies.txt` in the database folder | Where the Reddit login added in the app is kept |
+| `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` | – | Optional Reddit API app credentials (new apps need Reddit's approval); used instead of the cookies |
 | `REDDIT_USERNAME` / `REDDIT_PASSWORD` | – | Optional, with the above: see NSFW posts as your account does |
 | `IMGVAULT_IDLE_MINUTES` | `30` | Sign-in ends after this long without using the app |
 | `IMGVAULT_REMEMBER_DAYS` | `30` | The same, when "Keep me signed in" is ticked |
@@ -226,7 +227,21 @@ Then run a **Quick Reindex** to see the files (the app does this for you). Outsi
 - The script writes straight into the `-o` folder and skips duplicates the same way, except that it compares new files with that folder only, not the whole library.
 - Finished posts are recorded in `.reddit-archive.txt` in the output folder, so running it again only downloads new posts. Add `--update` to stop at the first post already downloaded (handy for a scheduled User Script); posts that failed are retried next time.
 - Other options: `--dry-run` (just list the media), `--limit N`, `--no-images`, `--no-videos`, `--sort top --time all` (Reddit only lists about 1000 posts per sort order, so this reaches older ones), `--cookies FILE` for age-restricted videos, `-v` for yt-dlp output. See `--help`.
-- If Reddit answers **403**, it is blocking anonymous access: create a free *script* app at <https://www.reddit.com/prefs/apps> and set its id and secret as the container variables `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` (used by both the app and the script). Add `REDDIT_USERNAME` / `REDDIT_PASSWORD` to see NSFW posts the way your account does.
+- The script signs in with `--reddit-cookies FILE` (or `REDDIT_COOKIES_FILE`); inside the container it doesn't pick up the login added in the app unless you pass that file, e.g. `--reddit-cookies /data/db/reddit_cookies.txt`.
+
+#### Signing in to Reddit
+
+Reddit blocks most downloads without a login, and new API apps now need Reddit's approval, so ImgVault signs in with the cookies of your own browser session:
+
+1. In your browser, sign in on reddit.com.
+2. Install a cookie export extension such as **Get cookies.txt LOCALLY** or **Cookie-Editor**, and export the cookies while on reddit.com (Netscape `cookies.txt` or JSON).
+3. In ImgVault, open **Upload → From link** and paste a profile link. Under the Reddit options, click **Sign in…** and choose the file.
+
+The cookies are checked with Reddit, then only the reddit.com ones are kept, in `reddit_cookies.txt` next to the database (readable only by the container's user, never sent back to the browser). They're used for the profile listing and for Reddit videos, and refreshed cookies from Reddit are saved back so the login lasts. The window shows which account is signed in; **Remove** deletes them.
+
+- The file is a login to your Reddit account: delete the exported copy from your computer afterwards. Signing out on reddit.com ends the session, after which you'll need to sign in again with a fresh export.
+- If a download says Reddit **refused your login cookies**, they've expired: export fresh ones and click **Change**.
+- If you have Reddit API access, setting `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` (plus `REDDIT_USERNAME` / `REDDIT_PASSWORD`) on the container uses that instead.
 
 ---
 
@@ -291,10 +306,13 @@ All endpoints are prefixed with `/api/`.
 | `GET` | `/api/upload/folders` | All folders in the library on disk, including empty ones |
 | `POST` | `/api/upload/folders` | Create a folder (`{"parent": "Trips", "name": "Summer"}`) |
 | `POST` | `/api/upload?filename=…&folder=…&last_modified=…` | Upload one file; the request body is the raw file |
-| `POST` | `/api/upload/url` | Download from a link with yt-dlp (`{"url": "…", "folder": "…"}`); returns a job. A Reddit profile link downloads everything the user posted into `folder/username` (job has `kind: "reddit"` and live counts in `reddit`) |
+| `POST` | `/api/upload/url` | Download from a link with yt-dlp (`{"url": "…", "folder": "…"}`); returns a job. A Reddit profile link downloads everything the user posted into `folder/username`, or into `folder` itself with `"user_subfolder": false` (job has `kind: "reddit"` and live counts in `reddit`) |
 | `GET` | `/api/upload/jobs` | List link downloads and their progress |
 | `GET` | `/api/upload/jobs/{id}` | One download's progress |
 | `DELETE` | `/api/upload/jobs/{id}` | Cancel a running download, or dismiss a finished one |
+| `GET` | `/api/reddit/login` | Whether a Reddit login is saved, and as which account (never the cookies) |
+| `POST` | `/api/reddit/login` | Save a Reddit login; the body is a browser cookie export (`cookies.txt` or JSON) |
+| `DELETE` | `/api/reddit/login` | Remove the saved Reddit login |
 
 ### Trash
 

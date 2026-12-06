@@ -8,6 +8,7 @@ downloads everything that user has posted (see reddit_dl.py).
 """
 import os
 import re
+import json
 import time
 import uuid
 import shutil
@@ -176,6 +177,90 @@ def cleanup_stale_temp_files(max_age_hours: float = 24) -> None:
                     pass
     if os.path.isdir(UPLOAD_TMP_DIR):
         shutil.rmtree(UPLOAD_TMP_DIR, ignore_errors=True)
+
+
+# ── Reddit login (browser cookies) ────────────────────────────────
+
+def reddit_cookies_path() -> str:
+    """Where the Reddit cookies added in the app are kept: next to the database, like
+    auth.json (REDDIT_COOKIES_FILE overrides)."""
+    return os.environ.get("REDDIT_COOKIES_FILE") or os.path.join(
+        os.path.dirname(os.environ.get("DB_PATH", "/data/db/snapvault.db")), "reddit_cookies.txt")
+
+
+def _reddit_meta_path() -> str:
+    return os.path.join(os.path.dirname(reddit_cookies_path()), "reddit_login.json")
+
+
+def _write_private(path: str, data: bytes) -> None:
+    """Write a file readable only by its owner, atomically (the cookies are a login)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def reddit_login_status() -> dict:
+    path = reddit_cookies_path()
+    meta = {}
+    try:
+        with open(_reddit_meta_path(), encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        pass
+    return {
+        "signedIn": os.path.isfile(path),
+        "user": meta.get("user"),
+        "savedAt": meta.get("savedAt"),
+        # App credentials in the environment take precedence over cookies
+        "usingApiApp": bool(os.environ.get("REDDIT_CLIENT_ID") and os.environ.get("REDDIT_CLIENT_SECRET")),
+    }
+
+
+def save_reddit_cookies(text: str) -> dict:
+    """Check an uploaded cookie export and keep it. Raises UploadError with what to fix."""
+    try:
+        jar = reddit_dl.parse_cookies(text)
+    except reddit_dl.CookieError as e:
+        raise UploadError(str(e))
+    if not reddit_dl.has_login_cookie(jar):
+        raise UploadError("These cookies don't include a Reddit login. Sign in on reddit.com "
+                          "in your browser first, then export the cookies again.")
+    user = None
+    try:
+        user = reddit_dl.Reddit(cookies=jar).whoami()
+        if user is None:
+            raise UploadError("Reddit says these cookies aren't signed in (they may have expired). "
+                              "Sign in on reddit.com again, then export the cookies again.")
+    except UploadError:
+        raise
+    except Exception as e:   # Reddit unreachable right now: keep them, they're checked on use
+        logger.warning(f"Could not check the Reddit login: {e}")
+
+    tmp = os.path.join(tempfile.gettempdir(), f"reddit-cookies-{uuid.uuid4().hex}.txt")
+    try:
+        jar.save(tmp, ignore_discard=True, ignore_expires=True)
+        with open(tmp, "rb") as f:
+            _write_private(reddit_cookies_path(), f.read())
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    _write_private(_reddit_meta_path(), json.dumps(
+        {"user": user, "savedAt": datetime.now().isoformat(timespec="seconds")}).encode())
+    logger.info(f"Reddit login saved{f' (u/{user})' if user else ''}")
+    return reddit_login_status()
+
+
+def remove_reddit_cookies() -> None:
+    for path in (reddit_cookies_path(), _reddit_meta_path()):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
 
 
 # ── URL download jobs ─────────────────────────────────────────────
@@ -385,7 +470,11 @@ class DownloadManager:
                 logger.warning(f"Reddit u/{job.reddit_user}: {msg.strip()}")
 
         job.reddit = reddit_dl.ProfileDownloader(
-            job.reddit_user, job.folder_abs, reddit_dl.Options(work_dir=work_dir),
+            job.reddit_user, job.folder_abs,
+            reddit_dl.Options(
+                work_dir=work_dir,
+                reddit_cookies=reddit_cookies_path() if os.path.isfile(reddit_cookies_path()) else None,
+            ),
             log=log, on_file=on_file, should_cancel=lambda: job.cancel_requested,
             find_duplicate=self._library_copy,
         )
