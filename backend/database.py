@@ -581,15 +581,20 @@ def delete_photos_by_ids(photo_ids: list[str]) -> list[dict]:
         return []
 
     unique_ids = list(dict.fromkeys(photo_ids))
-    placeholders = ",".join("?" for _ in unique_ids)
 
     conn = get_db()
-    rows = conn.execute(
-        f"SELECT * FROM photos WHERE id IN ({placeholders})",
-        unique_ids,
-    ).fetchall()
-
-    removed_info = [dict(row) for row in rows]
+    # Look up in chunks: "Select all" can send more IDs than SQLite allows
+    # as bound parameters in a single query.
+    removed_info = []
+    chunk = 900
+    for i in range(0, len(unique_ids), chunk):
+        part = unique_ids[i:i + chunk]
+        placeholders = ",".join("?" for _ in part)
+        rows = conn.execute(
+            f"SELECT * FROM photos WHERE id IN ({placeholders})",
+            part,
+        ).fetchall()
+        removed_info.extend(dict(row) for row in rows)
 
     if removed_info:
         conn.executemany("DELETE FROM photos WHERE id = ?", [(row["id"],) for row in removed_info])

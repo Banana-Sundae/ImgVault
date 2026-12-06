@@ -1,6 +1,6 @@
 import { useState, useMemo, useRef, useCallback, useEffect } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Play, MapPin, Calendar, CheckCircle2, Circle } from 'lucide-react';
+import { Play, MapPin, Calendar, CheckCircle2, Circle, MinusCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { Photo } from '@/lib/mock-data';
 
@@ -14,13 +14,15 @@ interface PhotoGridProps {
   deleteMode?: boolean;
   selectedIds?: Set<string>;
   onToggleSelect?: (id: string) => void;
+  /** Select (true) or deselect (false) every photo in a date group. */
+  onToggleGroup?: (ids: string[], select: boolean) => void;
   /** Show month headings. Only meaningful when the list is sorted by date. */
   groupByDate?: boolean;
 }
 
 // A row is either a date header or a row of photo thumbnails
 type GridRow =
-  | { type: 'header'; label: string; count: number }
+  | { type: 'header'; label: string; count: number; ids: string[] }
   | { type: 'photos'; photos: Photo[] };
 
 function groupByDate(photos: Photo[]): Map<string, Photo[]> {
@@ -50,7 +52,7 @@ function buildRows(photos: Photo[], cols: number, withDateHeadings: boolean): Gr
   const grouped = groupByDate(photos);
 
   for (const [label, groupPhotos] of grouped) {
-    rows.push({ type: 'header', label, count: groupPhotos.length });
+    rows.push({ type: 'header', label, count: groupPhotos.length, ids: groupPhotos.map(p => p.id) });
     for (let i = 0; i < groupPhotos.length; i += cols) {
       rows.push({ type: 'photos', photos: groupPhotos.slice(i, i + cols) });
     }
@@ -152,7 +154,7 @@ function PhotoThumbnail({ photo, onSelect, deleteMode, selected, onToggleSelect 
   );
 }
 
-export default function PhotoGrid({ photos, onSelect, hasMore, loadingMore, onLoadMore, deleteMode, selectedIds, onToggleSelect, groupByDate: showDateGroups = true }: PhotoGridProps) {
+export default function PhotoGrid({ photos, onSelect, hasMore, loadingMore, onLoadMore, deleteMode, selectedIds, onToggleSelect, onToggleGroup, groupByDate: showDateGroups = true }: PhotoGridProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [cols, setCols] = useState(4);
   
@@ -242,6 +244,12 @@ export default function PhotoGrid({ photos, onSelect, hasMore, loadingMore, onLo
           const row = rows[virtualRow.index];
 
           if (row.type === 'header') {
+            const selectedInGroup = deleteMode && selectedIds
+              ? row.ids.reduce((n, id) => n + (selectedIds.has(id) ? 1 : 0), 0)
+              : 0;
+            const allSelected = selectedInGroup === row.ids.length && row.ids.length > 0;
+            const someSelected = selectedInGroup > 0 && !allSelected;
+            const GroupIcon = allSelected ? CheckCircle2 : someSelected ? MinusCircle : Circle;
             return (
               <div
                 key={virtualRow.key}
@@ -255,8 +263,27 @@ export default function PhotoGrid({ photos, onSelect, hasMore, loadingMore, onLo
                 }}
                 className="flex items-end gap-2 pb-1.5 px-1"
               >
+                {deleteMode && onToggleGroup && (
+                  <button
+                    onClick={() => onToggleGroup(row.ids, !allSelected)}
+                    className="self-end -mb-0.5 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring active:scale-90 transition-transform"
+                    role="checkbox"
+                    aria-checked={allSelected ? true : someSelected ? 'mixed' : false}
+                    aria-label={`${allSelected ? 'Deselect' : 'Select'} all in ${row.label}`}
+                    title={allSelected ? 'Deselect this group' : 'Select this group'}
+                  >
+                    <GroupIcon
+                      className={cn(
+                        'h-5 w-5',
+                        allSelected || someSelected ? 'text-destructive' : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    />
+                  </button>
+                )}
                 <h3 className="text-sm font-semibold text-foreground">{row.label}</h3>
-                <span className="text-xs text-muted-foreground tabular-nums">{row.count} items</span>
+                <span className="text-xs text-muted-foreground tabular-nums">
+                  {deleteMode && selectedInGroup > 0 ? `${selectedInGroup} of ${row.count} selected` : `${row.count} items`}
+                </span>
               </div>
             );
           }

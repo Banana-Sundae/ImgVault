@@ -168,6 +168,42 @@ export default function Index() {
     }
   }, [viewMode, stats]);
 
+  // Select All: make sure every matching item is loaded (not just the pages
+  // scrolled so far), then select them all. Clicking again clears the selection.
+  const [selectAllBusy, setSelectAllBusy] = useState(false);
+  const handleSelectAll = async () => {
+    if (selectedIds.size > 0 && selectedIds.size >= totalCount) {
+      setSelectedIds(new Set());
+      return;
+    }
+    setSelectAllBusy(true);
+    try {
+      let all = photos;
+      if (photos.length < totalCount) {
+        const result = await fetchPhotos({ ...apiParams, limit: Math.min(totalCount - photos.length, 50000), offset: photos.length });
+        all = [...photos, ...result.items];
+        setPhotos(all);
+      }
+      setSelectedIds(new Set(all.map(p => p.id)));
+    } catch (e) {
+      console.error('Failed to load all photos for select all:', e);
+      toast.error('Could not load everything to select');
+    } finally {
+      setSelectAllBusy(false);
+    }
+  };
+
+  const handleToggleGroup = useCallback((ids: string[], select: boolean) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (select) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }, []);
+
   const handleDeleteSelected = async () => {
     if (selectedIds.size === 0) return;
     if (!confirm(`Delete ${selectedIds.size} file(s)? They will be moved to trash.`)) return;
@@ -219,6 +255,9 @@ export default function Index() {
         selectedCount={selectedIds.size}
         selectedIds={selectedIds}
         onDeleteSelected={handleDeleteSelected}
+        totalCount={totalCount}
+        onSelectAll={handleSelectAll}
+        selectAllBusy={selectAllBusy}
         onReindexComplete={loadPhotos}
         onAddToAlbumComplete={() => {
           setDeleteMode(false);
@@ -282,6 +321,7 @@ export default function Index() {
                 onLoadMore={loadMore}
                 deleteMode={deleteMode}
                 selectedIds={selectedIds}
+                onToggleGroup={handleToggleGroup}
                 onToggleSelect={(id) => {
                   setSelectedIds(prev => {
                     const next = new Set(prev);
