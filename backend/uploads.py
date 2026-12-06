@@ -3,7 +3,8 @@
 Files are written straight into PHOTOS_DIR, in the same folder structure the
 indexer reads, so an upload is just another file in the library. URL downloads
 use yt-dlp (the maintained fork of youtube-dl) and run as background jobs that
-the frontend polls for progress.
+the frontend polls for progress. A link to a Reddit profile becomes a job that
+downloads everything that user has posted (see reddit_dl.py).
 """
 import os
 import re
@@ -19,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Callable, Optional
 
+import reddit_dl
 from indexer import PHOTOS_DIR, ALL_EXTENSIONS
 
 logger = logging.getLogger("snapvault.uploads")
@@ -162,7 +164,10 @@ def cleanup_stale_temp_files(max_age_hours: float = 24) -> None:
     for dirpath, dirnames, files in os.walk(root):
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         for f in files:
-            if f.startswith(".imgvault-") and f.endswith(".uploading"):
+            stale = f.startswith(".imgvault-") and f.endswith(".uploading")
+            # interrupted Reddit profile downloads leave "name.jpg.part" next to their archive
+            stale = stale or (f.endswith(".part") and reddit_dl.ARCHIVE_NAME in files)
+            if stale:
                 p = os.path.join(dirpath, f)
                 try:
                     if os.path.getmtime(p) < cutoff:
@@ -180,9 +185,12 @@ class _Cancelled(Exception):
 
 
 class DownloadJob:
-    def __init__(self, url: str, folder_abs: str, folder_rel: str):
+    def __init__(self, url: str, folder_abs: str, folder_rel: str, reddit_user: Optional[str] = None):
         self.id = uuid.uuid4().hex[:12]
         self.url = url
+        self.kind = "reddit" if reddit_user else "link"
+        self.reddit_user = reddit_user
+        self.reddit: Optional[reddit_dl.ProfileDownloader] = None   # live progress of a profile job
         self.folder_abs = folder_abs
         self.folder = folder_rel
         self.status = "queued"           # queued | downloading | processing | done | error | cancelled
@@ -200,8 +208,22 @@ class DownloadJob:
         self.cancel_requested = False
 
     def to_dict(self) -> dict:
+        reddit = None
+        if self.kind == "reddit":
+            stats = self.reddit.stats if self.reddit else {}
+            reddit = {
+                "user": self.reddit_user,
+                "postsChecked": stats.get("posts", 0),
+                "filesSaved": stats.get("files", 0),
+                "alreadyDownloaded": stats.get("already", 0),
+                "skipped": stats.get("skipped", 0),
+                "failed": stats.get("failed", 0),
+                "current": self.reddit.current if self.reddit else None,
+            }
         return {
             "id": self.id,
+            "kind": self.kind,
+            "reddit": reddit,
             "url": self.url,
             "folder": self.folder,
             "status": self.status,
@@ -212,8 +234,9 @@ class DownloadJob:
             "eta": self.eta,
             "title": self.title,
             "error": self.error,
-            "photoIds": self.photo_ids,
-            "files": self.files,
+            # A profile can bring thousands of files; the list only needs the latest
+            "photoIds": self.photo_ids[-50:],
+            "files": self.files[-50:],
             "createdAt": datetime.fromtimestamp(self.created).isoformat(),
         }
 
@@ -233,13 +256,38 @@ class DownloadManager:
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise UploadError("Enter a full http:// or https:// link")
-        folder_abs, folder_rel = resolve_folder(folder)
-        job = DownloadJob(url, folder_abs, folder_rel)
+        reddit_user = reddit_dl.profile_user_from_url(url)
+        if reddit_user:
+            folder_abs, folder_rel = self._reddit_folder(folder, reddit_user)
+        else:
+            folder_abs, folder_rel = resolve_folder(folder)
+        job = DownloadJob(url, folder_abs, folder_rel, reddit_user)
         with self._lock:
             self._prune()
+            if reddit_user and any(
+                j.kind == "reddit" and j.folder_abs == folder_abs and not j.finished
+                for j in self._jobs.values()
+            ):
+                raise UploadError(f"u/{reddit_user} is already being downloaded into that folder")
             self._jobs[job.id] = job
         self._pool.submit(self._run, job)
         return job
+
+    @staticmethod
+    def _reddit_folder(folder: Optional[str], user: str) -> tuple[str, str]:
+        """A profile goes into a folder named after the user, inside the chosen folder
+        (or the chosen folder itself if it already is that user's folder)."""
+        parent_abs, parent_rel = resolve_folder(folder)
+        if parent_rel and parent_rel.split("/")[-1].lower() == user.lower():
+            return parent_abs, parent_rel
+        # Reuse an existing folder for this user whatever its case, so re-runs only add new posts
+        name = user
+        for entry in os.listdir(parent_abs):
+            if entry.lower() == user.lower() and os.path.isdir(os.path.join(parent_abs, entry)):
+                name = entry
+                break
+        rel = f"{parent_rel}/{name}" if parent_rel else name
+        return resolve_folder(rel, create=True)
 
     def get(self, job_id: str) -> Optional[DownloadJob]:
         return self._jobs.get(job_id)
@@ -277,6 +325,13 @@ class DownloadManager:
         job.status = "downloading"
         os.makedirs(UPLOAD_TMP_DIR, exist_ok=True)
         work_dir = tempfile.mkdtemp(prefix=f"{job.id}-", dir=UPLOAD_TMP_DIR)
+        if job.kind == "reddit":
+            try:
+                self._run_reddit(job, work_dir)
+            finally:
+                job.finished = time.time()
+                shutil.rmtree(work_dir, ignore_errors=True)
+            return
         try:
             files, info = self._download(job, work_dir)
             if job.cancel_requested:
@@ -306,6 +361,44 @@ class DownloadManager:
         finally:
             job.finished = time.time()
             shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _run_reddit(self, job: DownloadJob, work_dir: str) -> None:
+        """Download every photo/video the user has posted, indexing each file as it lands.
+        Posts already downloaded into this folder (listed in its .reddit-archive.txt) are skipped."""
+        job.title = f"u/{job.reddit_user}"
+
+        def on_file(path: str) -> None:
+            job.files.append(os.path.relpath(path, _photos_root()).replace(os.sep, "/"))
+            try:
+                photo_id = self._on_file_ready(path)
+                if photo_id:
+                    job.photo_ids.append(photo_id)
+            except Exception as e:   # the file is in the library; the next scan picks it up
+                logger.warning(f"Indexing downloaded file failed for {path}: {e}")
+
+        def log(msg: str, is_error: bool = False) -> None:
+            if is_error:
+                logger.warning(f"Reddit u/{job.reddit_user}: {msg.strip()}")
+
+        job.reddit = reddit_dl.ProfileDownloader(
+            job.reddit_user, job.folder_abs, reddit_dl.Options(work_dir=work_dir),
+            log=log, on_file=on_file, should_cancel=lambda: job.cancel_requested,
+        )
+        try:
+            stats = job.reddit.run()
+            job.progress = 1.0
+            if stats["files"] == 0 and stats["failed"] and not stats["already"]:
+                job.status, job.error = "error", "Nothing could be downloaded; check the server log"
+            else:
+                job.status = "done"
+            logger.info(f"Reddit u/{job.reddit_user} → {job.folder}: {stats}")
+        except reddit_dl.Cancelled:
+            job.status = "cancelled"
+        except reddit_dl.RedditError as e:
+            job.status, job.error = "error", str(e)
+        except Exception as e:
+            job.status, job.error = "error", _friendly_error(e)
+            logger.warning(f"Reddit download failed for u/{job.reddit_user}: {e}")
 
     def _download(self, job: DownloadJob, work_dir: str) -> tuple[list[str], dict]:
         import yt_dlp

@@ -1339,7 +1339,8 @@ class UrlUploadRequest(BaseModel):
 @app.post("/api/upload/url")
 def upload_from_url(req: UrlUploadRequest):
     """Download a video (YouTube and the many other sites yt-dlp supports) or a direct
-    link to a photo/video into the library. Returns a job to poll."""
+    link to a photo/video into the library. A Reddit profile link downloads every photo
+    and video that user has posted, into a subfolder named after them. Returns a job to poll."""
     try:
         job = download_manager.start(req.url, req.folder)
     except uploads.UploadError as e:

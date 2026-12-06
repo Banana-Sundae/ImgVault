@@ -544,8 +544,23 @@ export function uploadFile(
 
 export type DownloadStatus = 'queued' | 'downloading' | 'processing' | 'done' | 'error' | 'cancelled';
 
+/** Progress of a job that downloads everything a Reddit user has posted. */
+export interface RedditProgress {
+  user: string;
+  postsChecked: number;
+  filesSaved: number;
+  alreadyDownloaded: number;
+  skipped: number;
+  failed: number;
+  /** Title of the post being downloaded right now */
+  current: string | null;
+}
+
 export interface DownloadJob {
   id: string;
+  /** 'reddit' when the link was a Reddit profile */
+  kind: 'link' | 'reddit';
+  reddit: RedditProgress | null;
   url: string;
   folder: string;
   status: DownloadStatus;
@@ -557,11 +572,15 @@ export interface DownloadJob {
   title: string | null;
   error: string | null;
   photoIds: string[];
+  /** Library paths saved (the latest 50 for a Reddit profile) */
   files: string[];
   createdAt: string;
 }
 
-/** Download a video (YouTube and other sites, via yt-dlp) or a direct media link into a folder. */
+/**
+ * Download a video (YouTube and other sites, via yt-dlp) or a direct media link into a folder.
+ * A Reddit profile link downloads everything that user has posted, into a subfolder named after them.
+ */
 export async function startUrlDownload(url: string, folder: string): Promise<DownloadJob> {
   return uploadApi(`${API_BASE}/upload/url`, {
     method: 'POST',

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Upload, Folder as FolderIcon, FolderPlus, ChevronsUpDown, Check, X, Link2, Loader2,
-  ImageIcon, Film, CheckCircle2, AlertCircle, RotateCcw,
+  ImageIcon, Film, CheckCircle2, AlertCircle, RotateCcw, UserRound,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
@@ -48,6 +48,17 @@ function formatBytes(n: number | null | undefined) {
 /** The sidebar calls the top level "Root"; uploads use '' for it. */
 function toUploadFolder(sidebarFolder: string | null | undefined) {
   return !sidebarFolder || sidebarFolder === 'Root' ? '' : sidebarFolder;
+}
+
+/** The username when the link is a Reddit profile (not a single post). Matches backend/reddit_dl.py. */
+const REDDIT_PROFILE = /^(?:https?:\/\/)?(?:[\w-]+\.)?reddit\.com\/(?:u|user)\/([\w-]{2,30})\/?(?:(?:submitted|posts|overview)\/?)?(?:[?#].*)?$/i;
+
+function redditProfileUser(url: string): string | null {
+  return REDDIT_PROFILE.exec(url.trim())?.[1] ?? null;
+}
+
+function plural(n: number, word: string) {
+  return `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
 }
 
 function folderLabel(path: string) {
@@ -191,6 +202,56 @@ function StatusIcon({ status }: { status: ItemStatus | DownloadJob['status'] }) 
   return null;
 }
 
+// ── Reddit profile job ────────────────────────────────────────────
+
+function RedditJobRow({ job, running, onCancel }: { job: DownloadJob; running: boolean; onCancel: () => void }) {
+  const r = job.reddit!;
+  const notes = [
+    r.alreadyDownloaded ? `${r.alreadyDownloaded.toLocaleString()} already downloaded` : '',
+    r.skipped ? `${r.skipped.toLocaleString()} unavailable` : '',
+  ].filter(Boolean).join(' · ');
+  return (
+    <div className="flex items-center gap-2 rounded-md bg-secondary/40 px-2 py-1.5">
+      <UserRound className="h-4 w-4 text-muted-foreground shrink-0" />
+      <div className="flex-1 min-w-0">
+        <p className="text-xs truncate text-foreground" title={job.url}>
+          u/{r.user} <span className="text-muted-foreground">→ {folderLabel(job.folder)}</span>
+        </p>
+        {job.status === 'queued' && <p className="text-[10px] text-muted-foreground">Waiting…</p>}
+        {running && job.status !== 'queued' && (
+          <>
+            <p className="text-[10px] text-muted-foreground tabular-nums">
+              {plural(r.filesSaved, 'file')} saved · {plural(r.postsChecked, 'post')} checked
+            </p>
+            {r.current && <p className="text-[10px] text-muted-foreground truncate" title={r.current}>{r.current}</p>}
+          </>
+        )}
+        {job.status === 'done' && (
+          <p className="text-[10px] text-muted-foreground truncate" title={notes}>
+            {plural(r.filesSaved, 'new file')} from {plural(r.postsChecked, 'post')}{notes ? ` · ${notes}` : ''}
+          </p>
+        )}
+        {r.failed > 0 && job.status !== 'error' && (
+          <p className="text-[10px] text-destructive">{plural(r.failed, 'item')} failed — download again to retry</p>
+        )}
+        {job.status === 'error' && <p className="text-[10px] text-destructive line-clamp-2" title={job.error || ''}>{job.error}</p>}
+        {job.status === 'cancelled' && (
+          <p className="text-[10px] text-muted-foreground">Stopped after {plural(r.filesSaved, 'file')} — download again to continue</p>
+        )}
+      </div>
+      <StatusIcon status={job.status} />
+      <button
+        onClick={onCancel}
+        className="p-1 rounded hover:bg-secondary"
+        aria-label={running ? 'Stop download' : 'Dismiss'}
+        title={running ? 'Stop download' : 'Dismiss'}
+      >
+        <X className="h-3.5 w-3.5 text-muted-foreground" />
+      </button>
+    </div>
+  );
+}
+
 // ── Dialog ────────────────────────────────────────────────────────
 
 interface UploadDialogProps {
@@ -322,22 +383,42 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
   const [submitting, setSubmitting] = useState(false);
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const jobStatus = useRef(new Map<string, DownloadJob['status']>());
+  const jobFiles = useRef(new Map<string, number>());
+  const lastLiveRefresh = useRef(0);
+  const redditUser = redditProfileUser(url);
   const activeJobs = jobs.some((j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'processing');
 
   const refreshJobs = useCallback(async () => {
     try {
       const list = await fetchDownloadJobs();
       let newlyDone = 0;
+      let newFiles = false;
       for (const j of list) {
         const before = jobStatus.current.get(j.id);
         if (before && before !== j.status) {
-          if (j.status === 'done') { newlyDone++; toast.success(`Downloaded “${j.title || j.files[0] || j.url}”`); }
+          if (j.status === 'done') {
+            newlyDone++;
+            if (j.reddit) {
+              toast.success(`u/${j.reddit.user}: ${plural(j.reddit.filesSaved, 'new file')} downloaded`);
+            } else {
+              toast.success(`Downloaded “${j.title || j.files[0] || j.url}”`);
+            }
+          }
           if (j.status === 'error') toast.error(`Download failed: ${j.error || j.url}`);
         }
         jobStatus.current.set(j.id, j.status);
+        // A profile download saves files one by one; show them in the library as they arrive
+        const saved = j.reddit?.filesSaved ?? 0;
+        if (saved > (jobFiles.current.get(j.id) ?? 0)) newFiles = true;
+        jobFiles.current.set(j.id, saved);
       }
       setJobs(list);
-      if (newlyDone) onUploaded();
+      if (newlyDone) {
+        onUploaded();
+      } else if (newFiles && Date.now() - lastLiveRefresh.current > 10_000) {
+        lastLiveRefresh.current = Date.now();
+        onUploaded();
+      }
     } catch { /* ignore — next poll will retry */ }
   }, [onUploaded]);
 
@@ -509,19 +590,29 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
                 className="h-9 text-sm"
               />
               <Button onClick={handleDownload} disabled={!url.trim() || submitting} className="h-9 gap-1.5 shrink-0">
-                {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />}
-                Download
+                {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : redditUser ? <UserRound className="h-3.5 w-3.5" /> : <Link2 className="h-3.5 w-3.5" />}
+                {redditUser ? 'Download all' : 'Download'}
               </Button>
             </div>
-            <p className="text-[11px] text-muted-foreground -mt-1">
-              Works with YouTube and the many other sites yt-dlp supports, or a direct link to a photo or video.
-              Videos are saved as MP4. Downloads keep going if you close this window.
-            </p>
+            {redditUser ? (
+              <p className="text-[11px] text-foreground -mt-1 rounded-md bg-primary/10 px-2 py-1.5">
+                Reddit profile: every photo and video <span className="font-medium">u/{redditUser}</span> has posted
+                is saved into a <span className="font-medium">{redditUser}</span> folder inside “{folderLabel(folder)}”.
+                Posts already downloaded there are skipped, so run it again later to get only what's new.
+              </p>
+            ) : (
+              <p className="text-[11px] text-muted-foreground -mt-1">
+                Works with YouTube and the many other sites yt-dlp supports, or a direct link to a photo or video.
+                Paste a Reddit profile link (reddit.com/user/…) to get everything that user has posted.
+                Videos are saved as MP4. Downloads keep going if you close this window.
+              </p>
+            )}
 
             {jobs.length > 0 && (
               <div className="overflow-y-auto scrollbar-thin -mx-1 px-1 space-y-1.5 min-h-0 max-h-60">
                 {jobs.map((job) => {
                   const running = job.status === 'queued' || job.status === 'downloading' || job.status === 'processing';
+                  if (job.reddit) return <RedditJobRow key={job.id} job={job} running={running} onCancel={() => handleCancelJob(job)} />;
                   return (
                     <div key={job.id} className="flex items-center gap-2 rounded-md bg-secondary/40 px-2 py-1.5">
                       <Film className="h-4 w-4 text-muted-foreground shrink-0" />
