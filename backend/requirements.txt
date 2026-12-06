@@ -4,9 +4,6 @@ uvicorn[standard]==0.29.0
 Pillow==10.3.0
 pillow-heif==0.18.0
 exifread==3.0.0
-watchdog==4.0.0
-aiosqlite==0.20.0
-python-multipart==0.0.9
 imagehash==4.3.1
 # Unpinned on purpose: sites like YouTube change often and only the latest yt-dlp keeps up.
 # "deno" bundles the JavaScript runtime yt-dlp needs for YouTube.

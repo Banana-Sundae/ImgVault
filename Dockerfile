@@ -5,8 +5,8 @@
 # ---- Stage 1: Build React frontend ----
 FROM node:20-alpine AS frontend
 WORKDIR /app
-COPY package.json ./
-RUN npm install --legacy-peer-deps
+COPY package.json package-lock.json ./
+RUN npm ci --legacy-peer-deps
 COPY . .
 RUN npm run build
 
@@ -54,6 +54,6 @@ EXPOSE 8080
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s \
-  CMD curl -f http://localhost:8080/api/health || exit 1
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=4)" || exit 1
 
 CMD ["supervisord", "-n", "-c", "/etc/supervisor/conf.d/snapvault.conf"]
