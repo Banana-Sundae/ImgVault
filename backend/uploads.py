@@ -1,0 +1,436 @@
+"""Uploading media into the library: safe paths, folder creation and URL downloads.
+
+Files are written straight into PHOTOS_DIR, in the same folder structure the
+indexer reads, so an upload is just another file in the library. URL downloads
+use yt-dlp (the maintained fork of youtube-dl) and run as background jobs that
+the frontend polls for progress.
+"""
+import os
+import re
+import time
+import uuid
+import shutil
+import logging
+import tempfile
+import threading
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from typing import Callable, Optional
+
+from indexer import PHOTOS_DIR, ALL_EXTENSIONS
+
+logger = logging.getLogger("snapvault.uploads")
+
+# Downloads land here first and are moved into the library once complete, so the
+# indexer never sees half-written files. Defaults to a folder in the transcode
+# cache volume, which already exists in every install.
+UPLOAD_TMP_DIR = os.environ.get(
+    "UPLOAD_TMP_DIR",
+    os.path.join(os.environ.get("TRANSCODE_DIR", "/data/transcoded"), "_downloads"),
+)
+MAX_CONCURRENT_DOWNLOADS = int(os.environ.get("IMGVAULT_MAX_DOWNLOADS", "2"))
+
+_INVALID_NAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
+_name_lock = threading.Lock()   # picking a free filename + renaming must not interleave
+
+
+class UploadError(ValueError):
+    """A request the user can fix (bad folder, unsupported file, ...)."""
+
+
+# ── Paths ─────────────────────────────────────────────────────────
+
+def _photos_root() -> str:
+    return os.path.realpath(PHOTOS_DIR)
+
+
+def _clean_part(part: str) -> str:
+    part = _INVALID_NAME_CHARS.sub("", part).strip()
+    if not part or part in (".", "..") or part.startswith("."):
+        raise UploadError(f"Invalid folder name: {part!r}")
+    if len(part) > 120:
+        raise UploadError("Folder name is too long")
+    return part
+
+
+def normalize_folder(folder: Optional[str]) -> str:
+    """Turn a folder as the UI knows it into a clean path relative to PHOTOS_DIR.
+
+    "", None and "Root" (what the indexer calls the top level) all mean the root.
+    """
+    if not folder or folder.strip() in ("", "/", "Root"):
+        return ""
+    parts = [p for p in folder.replace("\\", "/").split("/") if p.strip()]
+    return "/".join(_clean_part(p) for p in parts)
+
+
+def resolve_folder(folder: Optional[str], create: bool = False) -> tuple[str, str]:
+    """Return (absolute path, relative path) for a library folder, refusing anything
+    that would end up outside PHOTOS_DIR (including through symlinks)."""
+    rel = normalize_folder(folder)
+    root = _photos_root()
+    target = os.path.realpath(os.path.join(root, rel)) if rel else root
+    if os.path.commonpath([root, target]) != root:
+        raise UploadError("Folder is outside the library")
+    if create:
+        os.makedirs(target, exist_ok=True)
+    elif not os.path.isdir(target):
+        raise UploadError(f"Folder does not exist: {rel or '/'}")
+    return target, rel
+
+
+def sanitize_filename(name: str) -> str:
+    name = os.path.basename((name or "").replace("\\", "/"))
+    name = _INVALID_NAME_CHARS.sub("_", name).strip().lstrip(".")
+    if not name:
+        raise UploadError("Missing file name")
+    stem, ext = os.path.splitext(name)
+    if ext.lower() not in ALL_EXTENSIONS:
+        raise UploadError(f"Unsupported file type: {ext or 'no extension'}")
+    return stem[:180].strip() + ext   # keep within filesystem limits
+
+
+def _reserve_unique(dest_dir: str, filename: str) -> str:
+    """Pick 'name.ext', 'name (1).ext', ... that does not exist yet. Call with _name_lock held."""
+    stem, ext = os.path.splitext(filename)
+    candidate = os.path.join(dest_dir, filename)
+    n = 1
+    while os.path.exists(candidate):
+        candidate = os.path.join(dest_dir, f"{stem} ({n}){ext}")
+        n += 1
+    return candidate
+
+
+def place_file(src: str, dest_dir: str, filename: str, mtime: Optional[float] = None) -> str:
+    """Move a finished file into the library under a free name; returns its absolute path."""
+    with _name_lock:
+        final = _reserve_unique(dest_dir, filename)
+        # Hold the name with an empty file so a parallel upload can't take it
+        open(final, "xb").close()
+    try:
+        shutil.move(src, final)
+    except Exception:
+        try:
+            os.remove(final)
+        except OSError:
+            pass
+        raise
+    if mtime:
+        try:
+            os.utime(final, (mtime, mtime))
+        except OSError:
+            pass
+    return final
+
+
+def temp_upload_path(dest_dir: str) -> str:
+    """Hidden, non-media name inside the target folder: the indexer skips it, and the
+    final rename is on the same filesystem."""
+    return os.path.join(dest_dir, f".imgvault-{uuid.uuid4().hex}.uploading")
+
+
+def list_library_folders() -> list[str]:
+    """Every folder under PHOTOS_DIR (including empty ones), relative, sorted. Hidden ones skipped."""
+    root = _photos_root()
+    folders: list[str] = []
+    if not os.path.isdir(root):
+        return folders
+    for dirpath, dirnames, _ in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        rel = os.path.relpath(dirpath, root)
+        if rel != ".":
+            folders.append(rel.replace(os.sep, "/"))
+    return sorted(folders, key=str.lower)
+
+
+def create_library_folder(parent: Optional[str], name: str) -> str:
+    parent_abs, parent_rel = resolve_folder(parent)
+    clean = _clean_part(name)
+    target = os.path.join(parent_abs, clean)
+    if os.path.exists(target):
+        raise UploadError(f"A folder named “{clean}” already exists here")
+    os.makedirs(target)
+    return f"{parent_rel}/{clean}" if parent_rel else clean
+
+
+def cleanup_stale_temp_files(max_age_hours: float = 24) -> None:
+    """Remove leftovers of uploads that were interrupted (server restart, crash)."""
+    cutoff = time.time() - max_age_hours * 3600
+    root = _photos_root()
+    for dirpath, dirnames, files in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for f in files:
+            if f.startswith(".imgvault-") and f.endswith(".uploading"):
+                p = os.path.join(dirpath, f)
+                try:
+                    if os.path.getmtime(p) < cutoff:
+                        os.remove(p)
+                except OSError:
+                    pass
+    if os.path.isdir(UPLOAD_TMP_DIR):
+        shutil.rmtree(UPLOAD_TMP_DIR, ignore_errors=True)
+
+
+# ── URL download jobs ─────────────────────────────────────────────
+
+class _Cancelled(Exception):
+    pass
+
+
+class DownloadJob:
+    def __init__(self, url: str, folder_abs: str, folder_rel: str):
+        self.id = uuid.uuid4().hex[:12]
+        self.url = url
+        self.folder_abs = folder_abs
+        self.folder = folder_rel
+        self.status = "queued"           # queued | downloading | processing | done | error | cancelled
+        self.progress = 0.0               # 0..1
+        self.downloaded_bytes = 0
+        self.total_bytes: Optional[int] = None
+        self.speed: Optional[float] = None
+        self.eta: Optional[int] = None
+        self.title: Optional[str] = None
+        self.error: Optional[str] = None
+        self.photo_ids: list[str] = []
+        self.files: list[str] = []
+        self.created = time.time()
+        self.finished: Optional[float] = None
+        self.cancel_requested = False
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "url": self.url,
+            "folder": self.folder,
+            "status": self.status,
+            "progress": round(self.progress, 4),
+            "downloadedBytes": self.downloaded_bytes,
+            "totalBytes": self.total_bytes,
+            "speed": self.speed,
+            "eta": self.eta,
+            "title": self.title,
+            "error": self.error,
+            "photoIds": self.photo_ids,
+            "files": self.files,
+            "createdAt": datetime.fromtimestamp(self.created).isoformat(),
+        }
+
+
+class DownloadManager:
+    """Runs yt-dlp downloads in a small thread pool and keeps their status for polling."""
+
+    def __init__(self, on_file_ready: Callable[[str], Optional[str]]):
+        # on_file_ready(abs_path) indexes the file and returns its photo id
+        self._on_file_ready = on_file_ready
+        self._jobs: dict[str, DownloadJob] = {}
+        self._lock = threading.Lock()
+        self._pool = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_DOWNLOADS, thread_name_prefix="download")
+
+    def start(self, url: str, folder: Optional[str]) -> DownloadJob:
+        url = (url or "").strip()
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise UploadError("Enter a full http:// or https:// link")
+        folder_abs, folder_rel = resolve_folder(folder)
+        job = DownloadJob(url, folder_abs, folder_rel)
+        with self._lock:
+            self._prune()
+            self._jobs[job.id] = job
+        self._pool.submit(self._run, job)
+        return job
+
+    def get(self, job_id: str) -> Optional[DownloadJob]:
+        return self._jobs.get(job_id)
+
+    def list_jobs(self) -> "list[DownloadJob]":
+        with self._lock:
+            self._prune()
+            return sorted(self._jobs.values(), key=lambda j: j.created, reverse=True)
+
+    def cancel_or_dismiss(self, job_id: str) -> bool:
+        job = self._jobs.get(job_id)
+        if not job:
+            return False
+        if job.status in ("queued", "downloading", "processing"):
+            job.cancel_requested = True
+            if job.status == "queued":
+                job.status = "cancelled"
+                job.finished = time.time()
+        else:
+            with self._lock:
+                self._jobs.pop(job_id, None)
+        return True
+
+    def _prune(self) -> None:
+        """Forget finished jobs after an hour."""
+        cutoff = time.time() - 3600
+        for jid in [j.id for j in self._jobs.values() if j.finished and j.finished < cutoff]:
+            self._jobs.pop(jid, None)
+
+    # -- worker --
+
+    def _run(self, job: DownloadJob) -> None:
+        if job.cancel_requested:
+            return
+        job.status = "downloading"
+        os.makedirs(UPLOAD_TMP_DIR, exist_ok=True)
+        work_dir = tempfile.mkdtemp(prefix=f"{job.id}-", dir=UPLOAD_TMP_DIR)
+        try:
+            files, info = self._download(job, work_dir)
+            if job.cancel_requested:
+                raise _Cancelled()
+            job.status = "processing"
+            mtime = _info_timestamp(info)
+            for path in files:
+                final = place_file(path, job.folder_abs, _library_name(path, info), mtime)
+                rel = os.path.relpath(final, _photos_root()).replace(os.sep, "/")
+                job.files.append(rel)
+                try:
+                    photo_id = self._on_file_ready(final)
+                    if photo_id:
+                        job.photo_ids.append(photo_id)
+                except Exception as e:   # file is in the library; the next scan will pick it up
+                    logger.warning(f"Indexing downloaded file failed for {rel}: {e}")
+            job.progress = 1.0
+            job.status = "done"
+            logger.info(f"Downloaded {job.url} → {', '.join(job.files)}")
+        except _Cancelled:
+            job.status = "cancelled"
+        except UploadError as e:
+            job.status, job.error = "error", str(e)
+        except Exception as e:
+            job.status, job.error = "error", _friendly_error(e)
+            logger.warning(f"Download failed for {job.url}: {e}")
+        finally:
+            job.finished = time.time()
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _download(self, job: DownloadJob, work_dir: str) -> tuple[list[str], dict]:
+        import yt_dlp
+        from yt_dlp.utils import DownloadError, UnsupportedError
+
+        def progress_hook(d: dict) -> None:
+            if job.cancel_requested:
+                raise _Cancelled()
+            if d.get("status") == "downloading":
+                done = d.get("downloaded_bytes") or 0
+                total = d.get("total_bytes") or d.get("total_bytes_estimate")
+                job.downloaded_bytes = done
+                job.total_bytes = int(total) if total else None
+                job.speed = d.get("speed")
+                job.eta = d.get("eta")
+                if total:
+                    # Separate video + audio streams are downloaded one after another;
+                    # never let the bar go backwards.
+                    job.progress = max(job.progress, min(done / total, 0.99))
+            elif d.get("status") == "finished":
+                job.progress = max(job.progress, 0.99)
+
+        def postprocessor_hook(d: dict) -> None:
+            if job.cancel_requested:
+                raise _Cancelled()
+            if d.get("status") == "started":
+                job.status = "processing"
+
+        opts = {
+            "outtmpl": os.path.join(work_dir, "%(title).150B [%(id)s].%(ext)s"),
+            "windowsfilenames": True,
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            # Prefer H.264 + AAC in MP4 so the file plays in every browser without transcoding
+            "format": "bv*+ba/b",
+            "format_sort": ["vcodec:h264", "res", "acodec:aac"],
+            "merge_output_format": "mp4",
+            "progress_hooks": [progress_hook],
+            "postprocessor_hooks": [postprocessor_hook],
+            "socket_timeout": 30,
+            "retries": 3,
+        }
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(job.url, download=True) or {}
+                job.title = info.get("title")
+        except _Cancelled:
+            raise
+        except (DownloadError, UnsupportedError):
+            if job.cancel_requested:   # yt-dlp may wrap the exception our hook raised
+                raise _Cancelled()
+            # yt-dlp doesn't handle plain links to images; fetch those directly
+            if _looks_like_direct_media(job.url):
+                return [self._direct_download(job, work_dir)], {}
+            raise
+
+        files = [
+            os.path.join(work_dir, f) for f in sorted(os.listdir(work_dir))
+            if os.path.splitext(f)[1].lower() in ALL_EXTENSIONS
+        ]
+        if not files:
+            raise UploadError("The download finished, but it isn't a photo or video format ImgVault supports")
+        return files, info
+
+    def _direct_download(self, job: DownloadJob, work_dir: str) -> str:
+        name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(job.url).path))
+        name = sanitize_filename(name)
+        dest = os.path.join(work_dir, name)
+        req = urllib.request.Request(job.url, headers={"User-Agent": "Mozilla/5.0 (ImgVault)"})
+        with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as out:
+            total = resp.headers.get("Content-Length")
+            job.total_bytes = int(total) if total and total.isdigit() else None
+            job.title = name
+            while True:
+                if job.cancel_requested:
+                    raise _Cancelled()
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                job.downloaded_bytes += len(chunk)
+                if job.total_bytes:
+                    job.progress = min(job.downloaded_bytes / job.total_bytes, 0.99)
+        return dest
+
+
+def _library_name(path: str, info: dict) -> str:
+    """'Title [id].mp4' — or just 'name.mp4' for a plain file link, where title and id are the same."""
+    name = os.path.basename(path)
+    vid = info.get("id")
+    if vid and info.get("title") == vid:
+        name = name.replace(f" [{vid}]", "", 1)
+    return sanitize_filename(name)
+
+
+def _looks_like_direct_media(url: str) -> bool:
+    path = urllib.parse.urlparse(url).path
+    return os.path.splitext(path)[1].lower() in ALL_EXTENSIONS
+
+
+def _info_timestamp(info: dict) -> Optional[float]:
+    """Give the file the date the media was published, so it sorts sensibly in the timeline."""
+    ts = info.get("timestamp") or info.get("release_timestamp")
+    if ts:
+        return float(ts)
+    for key in ("upload_date", "release_date"):
+        val = info.get(key)
+        if val and len(str(val)) == 8:
+            try:
+                return datetime.strptime(str(val), "%Y%m%d").timestamp()
+            except ValueError:
+                pass
+    return None
+
+
+def _friendly_error(e: Exception) -> str:
+    msg = str(e)
+    msg = re.sub(r"\x1b\[[0-9;]*m", "", msg)          # colour codes
+    msg = re.sub(r"^ERROR:\s*", "", msg)
+    msg = re.sub(r"^\[[\w:]+\] [^:]*: ", "", msg)                  # "[youtube] abc123: "
+    msg = re.sub(r";?\s*please report this issue.*$", "", msg, flags=re.S)
+    msg = re.sub(r"\s*\(caused by .*\)$", "", msg, flags=re.S)
+    if "Unsupported URL" in msg:
+        return "This link isn't supported. Try a link to the video's own page."
+    return msg[:400] or e.__class__.__name__

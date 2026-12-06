@@ -465,3 +465,118 @@ export async function sendActivity(): Promise<boolean> {
     return true;   // server unreachable: not a reason to lock
   }
 }
+
+// ── Uploads ───────────────────────────────────────────────────────
+
+/** Like fetchJson, but surfaces the server's own error message ("Unsupported file type", ...). */
+async function uploadApi<T>(input: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(input, init);
+  if (res.status === 401) {
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    throw new Error('Not logged in');
+  }
+  const body = isJsonResponse(res) ? await res.json().catch(() => null) : null;
+  if (!res.ok) throw new Error(body?.detail || `Request failed: ${res.status}`);
+  return body as T;
+}
+
+/** Every folder in the library on disk, including empty ones. Paths are relative, '' = top level. */
+export async function fetchLibraryFolders(): Promise<string[]> {
+  if (!(await isApiAvailable())) return [];
+  const res = await uploadApi<{ folders: string[] }>(`${API_BASE}/upload/folders`);
+  return res.folders;
+}
+
+export async function createLibraryFolder(parent: string, name: string): Promise<string> {
+  const res = await uploadApi<{ path: string }>(`${API_BASE}/upload/folders`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ parent, name }),
+  });
+  return res.path;
+}
+
+export interface UploadResult {
+  path: string;
+  filename: string;
+  photo: Photo | null;
+}
+
+/**
+ * Upload one file into a library folder. The body is the raw file (streamed to disk on the
+ * server). Uses XHR rather than fetch so we get upload progress.
+ */
+export function uploadFile(
+  file: File,
+  folder: string,
+  onProgress?: (fraction: number) => void,
+  signal?: AbortSignal,
+): Promise<UploadResult> {
+  return new Promise((resolve, reject) => {
+    const params = new URLSearchParams({ filename: file.name, folder });
+    if (file.lastModified) params.set('last_modified', String(file.lastModified));
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${API_BASE}/upload?${params}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
+    };
+    xhr.onload = () => {
+      let body: { detail?: string } | null = null;
+      try { body = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
+      if (xhr.status === 401) {
+        window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+        reject(new Error('Not logged in'));
+      } else if (xhr.status >= 200 && xhr.status < 300 && body) {
+        resolve(body as unknown as UploadResult);
+      } else if (xhr.status === 413) {
+        reject(new Error('File is too large for the server'));
+      } else {
+        reject(new Error(body?.detail || `Upload failed (${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error'));
+    xhr.onabort = () => reject(new DOMException('Upload cancelled', 'AbortError'));
+    signal?.addEventListener('abort', () => xhr.abort());
+    xhr.send(file);
+  });
+}
+
+export type DownloadStatus = 'queued' | 'downloading' | 'processing' | 'done' | 'error' | 'cancelled';
+
+export interface DownloadJob {
+  id: string;
+  url: string;
+  folder: string;
+  status: DownloadStatus;
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  speed: number | null;
+  eta: number | null;
+  title: string | null;
+  error: string | null;
+  photoIds: string[];
+  files: string[];
+  createdAt: string;
+}
+
+/** Download a video (YouTube and other sites, via yt-dlp) or a direct media link into a folder. */
+export async function startUrlDownload(url: string, folder: string): Promise<DownloadJob> {
+  return uploadApi(`${API_BASE}/upload/url`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url, folder }),
+  });
+}
+
+export async function fetchDownloadJobs(): Promise<DownloadJob[]> {
+  if (!(await isApiAvailable())) return [];
+  const res = await uploadApi<{ items: DownloadJob[] }>(`${API_BASE}/upload/jobs`);
+  return res.items;
+}
+
+/** Cancels a running download, or removes a finished one from the list. */
+export async function cancelDownloadJob(id: string): Promise<void> {
+  await uploadApi(`${API_BASE}/upload/jobs/${id}`, { method: 'DELETE' });
+}

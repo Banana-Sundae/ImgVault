@@ -45,6 +45,7 @@ ENV THUMB_DIR=/data/thumbnails
 ENV DB_PATH=/data/db/snapvault.db
 ENV TRANSCODE_DIR=/data/transcoded
 ENV CONVERT_DIR=/data/converted
+ENV UPLOAD_TMP_DIR=/data/transcoded/_downloads
 
 EXPOSE 8080
 

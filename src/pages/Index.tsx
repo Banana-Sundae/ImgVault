@@ -15,6 +15,7 @@ import AlbumsView from '@/components/AlbumsView';
 import RecentView from '@/components/RecentView';
 import SettingsView from '@/components/SettingsView';
 import PhotoViewer from '@/components/PhotoViewer';
+import UploadDialog from '@/components/UploadDialog';
 import { type Photo, type Folder } from '@/lib/mock-data';
 import { fetchPhotos, fetchFolders, fetchMapPhotos, fetchStats, deletePhotos, isApiAvailable } from '@/lib/api-client';
 import { toast } from 'sonner';
@@ -67,6 +68,8 @@ export default function Index() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [deleteMode, setDeleteMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [uploadBusy, setUploadBusy] = useState(false);
 
   // Debounce search query
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -151,6 +154,13 @@ export default function Index() {
     loadPhotos();
   }, [loadPhotos]);
 
+  // New media landed (upload or download): refresh the grid, folder tree and stats
+  const refreshAfterUpload = useCallback(() => {
+    loadPhotos();
+    fetchFolders().then(setFolders).catch(console.error);
+    setStats(null);
+  }, [loadPhotos]);
+
   // Load stats from server when switching to stats view
   useEffect(() => {
     if (viewMode === 'stats' && !stats) {
@@ -214,6 +224,8 @@ export default function Index() {
           setDeleteMode(false);
           setSelectedIds(new Set());
         }}
+        onUpload={() => setUploadOpen(true)}
+        uploadBusy={uploadBusy}
       />
       <div className="flex flex-1 min-h-0">
         <FolderSidebar
@@ -300,6 +312,14 @@ export default function Index() {
 
       {/* Mobile bottom navigation */}
       <BottomNav viewMode={viewMode} onViewModeChange={setViewMode} />
+
+      <UploadDialog
+        open={uploadOpen}
+        onOpenChange={setUploadOpen}
+        currentFolder={selectedFolder}
+        onUploaded={refreshAfterUpload}
+        onBusyChange={setUploadBusy}
+      />
 
       {selectedPhoto && (
         <PhotoViewer

@@ -1,0 +1,565 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Upload, Folder as FolderIcon, FolderPlus, ChevronsUpDown, Check, X, Link2, Loader2,
+  ImageIcon, Film, CheckCircle2, AlertCircle, RotateCcw,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { cn } from '@/lib/utils';
+import {
+  Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle,
+} from '@/components/ui/dialog';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import {
+  Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList,
+} from '@/components/ui/command';
+import { Input } from '@/components/ui/input';
+import { Button } from '@/components/ui/button';
+import { Progress } from '@/components/ui/progress';
+import {
+  fetchLibraryFolders, createLibraryFolder, uploadFile, startUrlDownload,
+  fetchDownloadJobs, cancelDownloadJob, type DownloadJob,
+} from '@/lib/api-client';
+
+// Keep in step with IMAGE_EXTENSIONS / VIDEO_EXTENSIONS in backend/indexer.py
+const IMAGE_EXT = ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff', '.tif', '.heic', '.heif', '.avif'];
+const VIDEO_EXT = ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.wmv', '.flv'];
+const ACCEPT = ['image/*', 'video/*', ...IMAGE_EXT, ...VIDEO_EXT].join(',');
+const PARALLEL_UPLOADS = 2;
+
+function extOf(name: string) {
+  const i = name.lastIndexOf('.');
+  return i >= 0 ? name.slice(i).toLowerCase() : '';
+}
+
+function isSupported(name: string) {
+  const ext = extOf(name);
+  return IMAGE_EXT.includes(ext) || VIDEO_EXT.includes(ext);
+}
+
+function formatBytes(n: number | null | undefined) {
+  if (!n) return '';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i > 1 ? 1 : 0)} ${units[i]}`;
+}
+
+/** The sidebar calls the top level "Root"; uploads use '' for it. */
+function toUploadFolder(sidebarFolder: string | null | undefined) {
+  return !sidebarFolder || sidebarFolder === 'Root' ? '' : sidebarFolder;
+}
+
+function folderLabel(path: string) {
+  return path ? path.split('/').join(' / ') : 'Library (top level)';
+}
+
+// ── Folder picker ─────────────────────────────────────────────────
+
+function FolderPicker({ folders, value, onChange, onCreated, disabled }: {
+  folders: string[];
+  value: string;
+  onChange: (path: string) => void;
+  onCreated: (path: string) => void;
+  disabled?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const handleCreate = async () => {
+    const name = newName.trim();
+    if (!name) return;
+    setBusy(true);
+    try {
+      const path = await createLibraryFolder(value, name);
+      onCreated(path);
+      toast.success(`Created folder “${folderLabel(path)}”`);
+      setNewName('');
+      setCreating(false);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not create folder');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2">
+      <label className="text-xs font-medium text-muted-foreground">Save to folder</label>
+      <div className="flex gap-2">
+        <Popover open={open} onOpenChange={setOpen}>
+          <PopoverTrigger asChild>
+            <Button
+              variant="outline"
+              role="combobox"
+              aria-expanded={open}
+              disabled={disabled}
+              className="flex-1 min-w-0 justify-between font-normal h-9"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <FolderIcon className="h-4 w-4 shrink-0 text-accent" />
+                <span className="truncate">{folderLabel(value)}</span>
+              </span>
+              <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 opacity-50" />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent className="p-0 w-[var(--radix-popover-trigger-width)] min-w-[16rem]" align="start">
+            <Command>
+              <CommandInput placeholder="Find a folder…" />
+              <CommandList className="max-h-64">
+                <CommandEmpty>No folder found.</CommandEmpty>
+                <CommandGroup>
+                  {['', ...folders].map((path) => {
+                    const depth = path ? path.split('/').length : 0;
+                    const name = path ? path.split('/').pop() : 'Library (top level)';
+                    return (
+                      <CommandItem
+                        key={path || '/'}
+                        value={path || 'library top level root'}
+                        onSelect={() => { onChange(path); setOpen(false); }}
+                        className="text-xs"
+                      >
+                        <span style={{ paddingLeft: `${Math.max(depth - 1, 0) * 14}px` }} className="flex items-center gap-2 min-w-0 flex-1">
+                          <FolderIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
+                          <span className="truncate">{name}</span>
+                        </span>
+                        <Check className={cn('h-3.5 w-3.5 ml-2', value === path ? 'opacity-100' : 'opacity-0')} />
+                      </CommandItem>
+                    );
+                  })}
+                </CommandGroup>
+              </CommandList>
+            </Command>
+          </PopoverContent>
+        </Popover>
+        <Button
+          variant="outline"
+          size="icon"
+          className="h-9 w-9 shrink-0"
+          onClick={() => setCreating((c) => !c)}
+          disabled={disabled}
+          aria-label="New folder"
+          title="New folder"
+        >
+          <FolderPlus className="h-4 w-4" />
+        </Button>
+      </div>
+      {creating && (
+        <div className="flex gap-2 fade-in">
+          <Input
+            autoFocus
+            placeholder={`New folder in ${value ? value.split('/').pop() : 'top level'}…`}
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') handleCreate();
+              if (e.key === 'Escape') { e.stopPropagation(); setCreating(false); }
+            }}
+            className="h-8 text-xs"
+          />
+          <Button size="sm" className="h-8 text-xs" onClick={handleCreate} disabled={!newName.trim() || busy}>
+            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Create'}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── File uploads ──────────────────────────────────────────────────
+
+type ItemStatus = 'pending' | 'uploading' | 'done' | 'error' | 'cancelled';
+
+interface UploadItem {
+  key: string;
+  file: File;
+  folder: string;
+  status: ItemStatus;
+  progress: number;
+  error?: string;
+  savedAs?: string;
+}
+
+function StatusIcon({ status }: { status: ItemStatus | DownloadJob['status'] }) {
+  if (status === 'done') return <CheckCircle2 className="h-4 w-4 text-primary shrink-0" />;
+  if (status === 'error') return <AlertCircle className="h-4 w-4 text-destructive shrink-0" />;
+  if (status === 'uploading' || status === 'downloading' || status === 'processing') {
+    return <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />;
+  }
+  return null;
+}
+
+// ── Dialog ────────────────────────────────────────────────────────
+
+interface UploadDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** Folder currently open in the sidebar — the default destination. */
+  currentFolder: string | null;
+  /** Called when new media has landed in the library, so views can refresh. */
+  onUploaded: () => void;
+  /** Reports whether uploads or downloads are still running (for a header indicator). */
+  onBusyChange?: (busy: boolean) => void;
+}
+
+/**
+ * Upload photos/videos from this device, or download them from a link (yt-dlp), into any
+ * folder of the library. Lives outside the dialog content so transfers keep going and
+ * finish properly when the dialog is closed.
+ */
+export default function UploadDialog({ open, onOpenChange, currentFolder, onUploaded, onBusyChange }: UploadDialogProps) {
+  const [folders, setFolders] = useState<string[]>([]);
+  const [folder, setFolder] = useState('');
+  const [tab, setTab] = useState<'files' | 'url'>('files');
+
+  // Each time the dialog opens: refresh folders and default to the folder being viewed
+  useEffect(() => {
+    if (!open) return;
+    const wanted = toUploadFolder(currentFolder);
+    fetchLibraryFolders()
+      .then((list) => {
+        setFolders(list);
+        setFolder(wanted && !list.includes(wanted) ? '' : wanted);
+      })
+      .catch(() => setFolder(wanted));
+  }, [open, currentFolder]);
+
+  const handleFolderCreated = (path: string) => {
+    setFolders((prev) => Array.from(new Set([...prev, path])).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' })));
+    setFolder(path);
+  };
+
+  // ── files ──
+  const [items, setItems] = useState<UploadItem[]>([]);
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const controllers = useRef(new Map<string, AbortController>());
+  const running = useRef(0);
+  const finishedInBatch = useRef(0);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
+  const patchItem = (key: string, patch: Partial<UploadItem>) =>
+    setItems((prev) => prev.map((it) => (it.key === key ? { ...it, ...patch } : it)));
+
+  const addFiles = (list: FileList | File[]) => {
+    const files = Array.from(list);
+    const ok = files.filter((f) => isSupported(f.name));
+    const skipped = files.length - ok.length;
+    if (skipped) toast.error(`${skipped} file(s) skipped — not a supported photo or video format`);
+    if (!ok.length) return;
+    setItems((prev) => [
+      ...prev,
+      ...ok.map((file) => ({
+        key: `${file.name}-${file.size}-${file.lastModified}-${Math.random().toString(36).slice(2, 8)}`,
+        file, folder, status: 'pending' as const, progress: 0,
+      })),
+    ]);
+  };
+
+  const pump = useCallback(() => {
+    const queue = itemsRef.current.filter((it) => it.status === 'pending' && !controllers.current.has(it.key));
+    while (running.current < PARALLEL_UPLOADS && queue.length) {
+      const item = queue.shift()!;
+      const ctrl = new AbortController();
+      controllers.current.set(item.key, ctrl);
+      running.current++;
+      // mark synchronously in the ref so the next pump doesn't pick it again
+      itemsRef.current = itemsRef.current.map((it) => (it.key === item.key ? { ...it, status: 'uploading' } : it));
+      patchItem(item.key, { status: 'uploading', progress: 0, error: undefined });
+      uploadFile(item.file, item.folder, (p) => patchItem(item.key, { progress: p }), ctrl.signal)
+        .then((res) => {
+          patchItem(item.key, { status: 'done', progress: 1, savedAs: res.path });
+          finishedInBatch.current++;
+        })
+        .catch((e) => {
+          if (e?.name === 'AbortError') patchItem(item.key, { status: 'cancelled' });
+          else patchItem(item.key, { status: 'error', error: e instanceof Error ? e.message : 'Upload failed' });
+        })
+        .finally(() => {
+          controllers.current.delete(item.key);
+          running.current--;
+          const stillQueued = itemsRef.current.some((it) => it.status === 'pending' && !controllers.current.has(it.key));
+          if (running.current === 0 && !stillQueued) {
+            if (finishedInBatch.current > 0) {
+              toast.success(`Uploaded ${finishedInBatch.current} file(s)`);
+              onUploaded();
+            }
+            finishedInBatch.current = 0;
+          } else {
+            pump();
+          }
+        });
+    }
+  }, [onUploaded]);
+
+  const startUploads = () => {
+    // Pending items go to the folder chosen now
+    itemsRef.current = itemsRef.current.map((it) => (it.status === 'pending' ? { ...it, folder } : it));
+    setItems(itemsRef.current);
+    pump();
+  };
+
+  const retry = (key: string) => {
+    itemsRef.current = itemsRef.current.map((it) => (it.key === key ? { ...it, status: 'pending', progress: 0, error: undefined } : it));
+    setItems(itemsRef.current);
+    if (running.current > 0) pump(); // otherwise waits for the Upload button
+  };
+
+  const removeItem = (key: string) => {
+    controllers.current.get(key)?.abort();
+    setItems((prev) => prev.filter((it) => it.key !== key));
+  };
+
+  const pendingCount = items.filter((it) => it.status === 'pending').length;
+  const uploadingCount = items.filter((it) => it.status === 'uploading').length;
+  const finishedCount = items.filter((it) => it.status === 'done' || it.status === 'cancelled').length;
+
+  // ── URL downloads ──
+  const [url, setUrl] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [jobs, setJobs] = useState<DownloadJob[]>([]);
+  const jobStatus = useRef(new Map<string, DownloadJob['status']>());
+  const activeJobs = jobs.some((j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'processing');
+
+  const refreshJobs = useCallback(async () => {
+    try {
+      const list = await fetchDownloadJobs();
+      let newlyDone = 0;
+      for (const j of list) {
+        const before = jobStatus.current.get(j.id);
+        if (before && before !== j.status) {
+          if (j.status === 'done') { newlyDone++; toast.success(`Downloaded “${j.title || j.files[0] || j.url}”`); }
+          if (j.status === 'error') toast.error(`Download failed: ${j.error || j.url}`);
+        }
+        jobStatus.current.set(j.id, j.status);
+      }
+      setJobs(list);
+      if (newlyDone) onUploaded();
+    } catch { /* ignore — next poll will retry */ }
+  }, [onUploaded]);
+
+  useEffect(() => { if (open) refreshJobs(); }, [open, refreshJobs]);
+  useEffect(() => {
+    if (!activeJobs) return;
+    const id = setInterval(refreshJobs, 1000);
+    return () => clearInterval(id);
+  }, [activeJobs, refreshJobs]);
+
+  const handleDownload = async () => {
+    const link = url.trim();
+    if (!link) return;
+    setSubmitting(true);
+    try {
+      const job = await startUrlDownload(link, folder);
+      jobStatus.current.set(job.id, job.status);
+      setJobs((prev) => [job, ...prev]);
+      setUrl('');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not start download');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCancelJob = async (job: DownloadJob) => {
+    try {
+      await cancelDownloadJob(job.id);
+      if (job.status === 'done' || job.status === 'error' || job.status === 'cancelled') {
+        setJobs((prev) => prev.filter((j) => j.id !== job.id));
+      } else {
+        refreshJobs();
+      }
+    } catch { /* already gone */ setJobs((prev) => prev.filter((j) => j.id !== job.id)); }
+  };
+
+  const busy = uploadingCount > 0 || activeJobs;
+  useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
+
+  const totalUploadProgress = useMemo(() => {
+    const active = items.filter((it) => it.status !== 'cancelled' && it.status !== 'error');
+    const total = active.reduce((s, it) => s + it.file.size, 0);
+    if (!total) return 0;
+    return active.reduce((s, it) => s + it.file.size * (it.status === 'done' ? 1 : it.status === 'uploading' ? it.progress : 0), 0) / total;
+  }, [items]);
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-lg max-h-[90dvh] flex flex-col gap-4 overflow-hidden">
+        <DialogHeader>
+          <DialogTitle>Add to library</DialogTitle>
+          <DialogDescription>
+            Photos and videos are saved into your library folders and indexed straight away.
+          </DialogDescription>
+        </DialogHeader>
+
+        <FolderPicker
+          folders={folders}
+          value={folder}
+          onChange={setFolder}
+          onCreated={handleFolderCreated}
+        />
+
+        <Tabs value={tab} onValueChange={(v) => setTab(v as 'files' | 'url')} className="flex flex-col min-h-0 flex-1">
+          <TabsList className="grid grid-cols-2 w-full">
+            <TabsTrigger value="files" className="gap-1.5 text-xs"><Upload className="h-3.5 w-3.5" />Files</TabsTrigger>
+            <TabsTrigger value="url" className="gap-1.5 text-xs"><Link2 className="h-3.5 w-3.5" />From link</TabsTrigger>
+          </TabsList>
+
+          {/* Files */}
+          <TabsContent value="files" className="flex flex-col gap-3 min-h-0 flex-1 data-[state=inactive]:hidden">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                if (e.dataTransfer.files?.length) addFiles(e.dataTransfer.files);
+              }}
+              className={cn(
+                'w-full rounded-lg border-2 border-dashed px-4 py-6 text-center transition-colors',
+                dragOver ? 'border-primary bg-primary/5' : 'border-border hover:border-primary/50 hover:bg-secondary/40',
+              )}
+            >
+              <Upload className="h-6 w-6 mx-auto mb-2 text-muted-foreground" />
+              <p className="text-sm text-foreground">Drop photos and videos here, or <span className="text-primary font-medium">browse</span></p>
+              <p className="text-[11px] text-muted-foreground mt-1">JPG, PNG, HEIC, WebP, MP4, MOV, MKV and more</p>
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept={ACCEPT}
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files) addFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+
+            {items.length > 0 && (
+              <>
+                <div className="overflow-y-auto scrollbar-thin -mx-1 px-1 space-y-1.5 min-h-0 max-h-60">
+                  {items.map((it) => {
+                    const isVideo = VIDEO_EXT.includes(extOf(it.file.name));
+                    return (
+                      <div key={it.key} className="flex items-center gap-2 rounded-md bg-secondary/40 px-2 py-1.5">
+                        {isVideo ? <Film className="h-4 w-4 text-muted-foreground shrink-0" /> : <ImageIcon className="h-4 w-4 text-muted-foreground shrink-0" />}
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-baseline gap-2">
+                            <span className="text-xs truncate text-foreground" title={it.file.name}>{it.file.name}</span>
+                            <span className="text-[10px] text-muted-foreground tabular-nums ml-auto shrink-0">{formatBytes(it.file.size)}</span>
+                          </div>
+                          {it.status === 'uploading' && <Progress value={it.progress * 100} className="h-1 mt-1" />}
+                          {it.status === 'error' && <p className="text-[10px] text-destructive truncate" title={it.error}>{it.error}</p>}
+                          {it.status === 'done' && it.savedAs && <p className="text-[10px] text-muted-foreground truncate" title={it.savedAs}>Saved to {it.savedAs}</p>}
+                          {it.status === 'cancelled' && <p className="text-[10px] text-muted-foreground">Cancelled</p>}
+                        </div>
+                        <StatusIcon status={it.status} />
+                        {it.status === 'error' && (
+                          <button onClick={() => retry(it.key)} className="p-1 rounded hover:bg-secondary" aria-label="Retry" title="Retry">
+                            <RotateCcw className="h-3.5 w-3.5 text-muted-foreground" />
+                          </button>
+                        )}
+                        {it.status !== 'done' && (
+                          <button onClick={() => removeItem(it.key)} className="p-1 rounded hover:bg-secondary" aria-label={it.status === 'uploading' ? 'Cancel' : 'Remove'} title={it.status === 'uploading' ? 'Cancel' : 'Remove'}>
+                            <X className="h-3.5 w-3.5 text-muted-foreground" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                {uploadingCount > 0 && <Progress value={totalUploadProgress * 100} className="h-1.5" />}
+                <div className="flex items-center gap-2">
+                  {finishedCount > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-xs"
+                      onClick={() => setItems((prev) => prev.filter((it) => it.status !== 'done' && it.status !== 'cancelled'))}
+                    >
+                      Clear finished
+                    </Button>
+                  )}
+                  <div className="flex-1" />
+                  <Button size="sm" onClick={startUploads} disabled={pendingCount === 0} className="gap-1.5">
+                    {uploadingCount > 0 ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                    {pendingCount > 0 ? `Upload ${pendingCount} file${pendingCount === 1 ? '' : 's'}` : uploadingCount > 0 ? 'Uploading…' : 'Upload'}
+                  </Button>
+                </div>
+              </>
+            )}
+          </TabsContent>
+
+          {/* From link */}
+          <TabsContent value="url" className="flex flex-col gap-3 min-h-0 flex-1 data-[state=inactive]:hidden">
+            <div className="flex gap-2">
+              <Input
+                type="url"
+                inputMode="url"
+                placeholder="https://www.youtube.com/watch?v=…"
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && handleDownload()}
+                className="h-9 text-sm"
+              />
+              <Button onClick={handleDownload} disabled={!url.trim() || submitting} className="h-9 gap-1.5 shrink-0">
+                {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />}
+                Download
+              </Button>
+            </div>
+            <p className="text-[11px] text-muted-foreground -mt-1">
+              Works with YouTube and the many other sites yt-dlp supports, or a direct link to a photo or video.
+              Videos are saved as MP4. Downloads keep going if you close this window.
+            </p>
+
+            {jobs.length > 0 && (
+              <div className="overflow-y-auto scrollbar-thin -mx-1 px-1 space-y-1.5 min-h-0 max-h-60">
+                {jobs.map((job) => {
+                  const running = job.status === 'queued' || job.status === 'downloading' || job.status === 'processing';
+                  return (
+                    <div key={job.id} className="flex items-center gap-2 rounded-md bg-secondary/40 px-2 py-1.5">
+                      <Film className="h-4 w-4 text-muted-foreground shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <p className="text-xs truncate text-foreground" title={job.url}>{job.title || job.url}</p>
+                        {job.status === 'queued' && <p className="text-[10px] text-muted-foreground">Waiting…</p>}
+                        {job.status === 'downloading' && (
+                          <>
+                            <Progress value={job.progress * 100} className="h-1 mt-1" />
+                            <p className="text-[10px] text-muted-foreground tabular-nums mt-0.5">
+                              {Math.round(job.progress * 100)}%
+                              {job.totalBytes ? ` of ${formatBytes(job.totalBytes)}` : job.downloadedBytes ? ` · ${formatBytes(job.downloadedBytes)}` : ''}
+                              {job.speed ? ` · ${formatBytes(job.speed)}/s` : ''}
+                            </p>
+                          </>
+                        )}
+                        {job.status === 'processing' && <p className="text-[10px] text-muted-foreground">Processing…</p>}
+                        {job.status === 'done' && <p className="text-[10px] text-muted-foreground truncate" title={job.files.join(', ')}>Saved to {job.files.join(', ')}</p>}
+                        {job.status === 'error' && <p className="text-[10px] text-destructive line-clamp-2" title={job.error || ''}>{job.error}</p>}
+                        {job.status === 'cancelled' && <p className="text-[10px] text-muted-foreground">Cancelled</p>}
+                      </div>
+                      <StatusIcon status={job.status} />
+                      <button
+                        onClick={() => handleCancelJob(job)}
+                        className="p-1 rounded hover:bg-secondary"
+                        aria-label={running ? 'Cancel download' : 'Dismiss'}
+                        title={running ? 'Cancel download' : 'Dismiss'}
+                      >
+                        <X className="h-3.5 w-3.5 text-muted-foreground" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </TabsContent>
+        </Tabs>
+      </DialogContent>
+    </Dialog>
+  );
+}
