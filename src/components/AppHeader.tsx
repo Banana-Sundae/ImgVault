@@ -1,4 +1,4 @@
-import { PanelLeft, LayoutGrid, Map, Loader2, Trash2, ImageIcon, Film, Pencil, FolderHeart, Clock, FolderPlus, Settings, Upload } from 'lucide-react';
+import { PanelLeft, LayoutGrid, Map, Loader2, Trash2, ImageIcon, Film, Pencil, CheckCheck, FolderHeart, Clock, FolderPlus, Settings, Upload } from 'lucide-react';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
 import { useEffect, useState, useCallback, useRef } from 'react';
@@ -21,6 +21,10 @@ interface AppHeaderProps {
   selectedCount?: number;
   selectedIds?: Set<string>;
   onDeleteSelected?: () => void;
+  /** Total number of items matching the current filters (selectable via Select All). */
+  totalCount?: number;
+  onSelectAll?: () => void;
+  selectAllBusy?: boolean;
   onReindexComplete?: () => void;
   onAddToAlbumComplete?: () => void;
   onUpload?: () => void;
@@ -144,7 +148,7 @@ function AddToAlbumButton({ selectedIds, onComplete }: { selectedIds?: Set<strin
   );
 }
 
-export default function AppHeader({ onToggleSidebar, viewMode, onViewModeChange, typeFilter, onTypeFilterChange, deleteMode, onDeleteModeChange, selectedCount = 0, selectedIds, onDeleteSelected, onReindexComplete, onAddToAlbumComplete, onUpload, uploadBusy }: AppHeaderProps) {
+export default function AppHeader({ onToggleSidebar, viewMode, onViewModeChange, typeFilter, onTypeFilterChange, deleteMode, onDeleteModeChange, selectedCount = 0, selectedIds, onDeleteSelected, totalCount = 0, onSelectAll, selectAllBusy, onReindexComplete, onAddToAlbumComplete, onUpload, uploadBusy }: AppHeaderProps) {
   const { status: indexStatus } = useIndexStatus();
   const isMobile = useIsMobile();
   const wasRunningRef = useRef(false);
@@ -222,6 +226,25 @@ export default function AppHeader({ onToggleSidebar, viewMode, onViewModeChange,
             <Pencil className="h-4 w-4" />
           </button>
         )}
+
+        {deleteMode && onSelectAll && totalCount > 0 && (() => {
+          const allSelected = selectedCount >= totalCount;
+          return (
+            <button
+              onClick={onSelectAll}
+              disabled={selectAllBusy}
+              className={cn(
+                'inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium transition-colors active:scale-95 disabled:opacity-60',
+                allSelected ? 'bg-secondary text-foreground' : 'text-muted-foreground hover:text-foreground hover:bg-secondary',
+              )}
+              aria-label={allSelected ? 'Deselect all' : 'Select all'}
+              title={allSelected ? 'Deselect all' : `Select all ${totalCount.toLocaleString()}`}
+            >
+              {selectAllBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCheck className="h-3.5 w-3.5" />}
+              <span className="hidden sm:inline">{allSelected ? 'Deselect all' : 'Select all'}</span>
+            </button>
+          );
+        })()}
 
         {deleteMode && selectedCount > 0 && onDeleteSelected && (
           <>
