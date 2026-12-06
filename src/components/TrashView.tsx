@@ -29,7 +29,9 @@ function formatFileSize(bytes: number) {
 }
 
 function daysUntilPurge(deletedAt: string) {
-  const deleted = new Date(deletedAt + 'Z');
+  const iso = deletedAt.includes('T') ? deletedAt : deletedAt.replace(' ', 'T');
+  const deleted = new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : `${iso}Z`);
+  if (Number.isNaN(deleted.getTime())) return 0;
   const purgeDate = new Date(deleted.getTime() + 30 * 24 * 60 * 60 * 1000);
   const now = new Date();
   const days = Math.max(0, Math.ceil((purgeDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)));

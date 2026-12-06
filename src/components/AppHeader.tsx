@@ -227,7 +227,7 @@ export default function AppHeader({ onToggleSidebar, viewMode, onViewModeChange,
           </button>
         )}
 
-        {deleteMode && onSelectAll && totalCount > 0 && (() => {
+        {viewMode === 'grid' && deleteMode && onSelectAll && totalCount > 0 && (() => {
           const allSelected = selectedCount >= totalCount;
           return (
             <button
@@ -246,7 +246,7 @@ export default function AppHeader({ onToggleSidebar, viewMode, onViewModeChange,
           );
         })()}
 
-        {deleteMode && selectedCount > 0 && onDeleteSelected && (
+        {viewMode === 'grid' && deleteMode && selectedCount > 0 && onDeleteSelected && (
           <>
             <button
               onClick={onDeleteSelected}

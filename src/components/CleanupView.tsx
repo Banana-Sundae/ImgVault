@@ -144,12 +144,12 @@ interface SimilarGroupsSectionProps {
   groups: Photo[][];
   selected: Set<string>;
   onToggleSelect: (id: string) => void;
-  onAutoSelect: () => void;
-  onClearAll: () => void;
+  onAutoSelect: (visibleGroups: Photo[][]) => void;
+  onClearAll: (visibleGroups: Photo[][]) => void;
   onView: (photo: Photo) => void;
   summary: { similarGroupCount: number; similarPhotoCount: number };
   ignoredGroups: Set<string>;
-  onIgnoreGroup: (key: string) => void;
+  onIgnoreGroup: (key: string, group: Photo[]) => void;
   onResetIgnored: () => void;
 }
 
@@ -195,14 +195,14 @@ function SimilarGroupsSection({ groups, selected, onToggleSelect, onAutoSelect, 
         <div className="border-t border-border">
           <div className="flex items-center gap-2 px-3 py-2 bg-muted/30 flex-wrap">
             <button
-              onClick={onAutoSelect}
+              onClick={() => onAutoSelect(visibleGroups)}
               className="inline-flex items-center gap-1 text-xs font-medium text-foreground hover:text-primary transition-colors"
             >
               <CheckSquare className="h-3 w-3" /> Auto-select extras
             </button>
             {selectedCount > 0 && (
               <button
-                onClick={onClearAll}
+                onClick={() => onClearAll(visibleGroups)}
                 className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
               >
                 <Square className="h-3 w-3" /> Clear
@@ -232,16 +232,16 @@ function SimilarGroupsSection({ groups, selected, onToggleSelect, onAutoSelect, 
             {visibleGroups.length === 0 ? (
               <p className="text-xs text-muted-foreground text-center py-4">All similar groups have been ignored</p>
             ) : (
-              visibleGroups.map((group, gi) => {
+              visibleGroups.map((group) => {
                 const groupKey = getGroupKey(group);
                 return (
-                  <div key={gi} className="rounded-md border border-border/60 p-2">
+                  <div key={groupKey} className="rounded-md border border-border/60 p-2">
                     <div className="flex items-center justify-between mb-1.5">
                       <p className="text-[10px] text-muted-foreground">
                         {group.length} photos taken within seconds · {group[0]?.createdAt?.slice(0, 10)}
                       </p>
                       <button
-                        onClick={() => onIgnoreGroup(groupKey)}
+                        onClick={() => onIgnoreGroup(groupKey, group)}
                         className="inline-flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground transition-colors shrink-0 ml-2"
                         title="Ignore this group"
                       >
@@ -305,18 +305,29 @@ export default function CleanupView({ onSelect }: { onSelect: (photo: Photo) => 
     } catch { return new Set(); }
   });
 
-  const ignoreGroup = (key: string) => {
+  useEffect(() => {
+    try {
+      if (ignoredGroups.size === 0) localStorage.removeItem(IGNORED_KEY);
+      else localStorage.setItem(IGNORED_KEY, JSON.stringify([...ignoredGroups]));
+    } catch { /* storage quota or private mode */ }
+  }, [ignoredGroups]);
+
+  const ignoreGroup = (key: string, group: Photo[]) => {
     setIgnoredGroups(prev => {
       const next = new Set(prev);
       next.add(key);
-      localStorage.setItem(IGNORED_KEY, JSON.stringify([...next]));
+      return next;
+    });
+    // Also deselect any photos in the newly ignored group so they aren't deleted accidentally
+    setSelected(prev => {
+      const next = new Set(prev);
+      group.forEach(p => next.delete(p.id));
       return next;
     });
   };
 
   const resetIgnored = () => {
     setIgnoredGroups(new Set());
-    localStorage.removeItem(IGNORED_KEY);
   };
 
   const load = useCallback(async () => {
@@ -358,11 +369,10 @@ export default function CleanupView({ onSelect }: { onSelect: (photo: Photo) => 
     });
   };
 
-  const autoSelectSimilar = () => {
-    if (!data) return;
+  const autoSelectSimilar = (visibleGroups: Photo[][]) => {
     setSelected(prev => {
       const next = new Set(prev);
-      for (const group of data.similarGroups) {
+      for (const group of visibleGroups) {
         for (let i = 1; i < group.length; i++) {
           next.add(group[i].id);
         }
@@ -371,12 +381,11 @@ export default function CleanupView({ onSelect }: { onSelect: (photo: Photo) => 
     });
   };
 
-  const clearSimilar = () => {
-    if (!data) return;
-    const allSimilarIds = data.similarGroups.flat().map(p => p.id);
+  const clearSimilar = (visibleGroups: Photo[][]) => {
+    const ids = visibleGroups.flat().map(p => p.id);
     setSelected(prev => {
       const next = new Set(prev);
-      allSimilarIds.forEach(id => next.delete(id));
+      ids.forEach(id => next.delete(id));
       return next;
     });
   };

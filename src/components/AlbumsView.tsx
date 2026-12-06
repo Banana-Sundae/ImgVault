@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Plus, Trash2, ArrowLeft, ImageIcon, Pencil, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import {
@@ -54,19 +54,28 @@ export default function AlbumsView({ onSelectPhoto, addingPhotoIds, onAddComplet
 
   useEffect(() => { loadAlbums(); }, [loadAlbums]);
 
+  const openGenRef = useRef(0);
+  const [submitting, setSubmitting] = useState(false);
+
   const openAlbum = useCallback(async (album: Album) => {
+    const gen = ++openGenRef.current;
     setSelectedAlbum(album);
     setLoadingPhotos(true);
     try {
       const res = await fetchAlbumPhotos(album.id);
+      if (gen !== openGenRef.current) return;
       setAlbumPhotos(res.items);
       setAlbumTotal(res.total);
-    } catch { toast.error('Failed to load album photos'); }
-    finally { setLoadingPhotos(false); }
+    } catch {
+      if (gen === openGenRef.current) toast.error('Failed to load album photos');
+    } finally {
+      if (gen === openGenRef.current) setLoadingPhotos(false);
+    }
   }, []);
 
   const handleCreate = async () => {
-    if (!newName.trim()) return;
+    if (!newName.trim() || submitting) return;
+    setSubmitting(true);
     try {
       await createAlbum(newName.trim(), newDesc.trim());
       setNewName('');
@@ -75,6 +84,7 @@ export default function AlbumsView({ onSelectPhoto, addingPhotoIds, onAddComplet
       toast.success('Album created');
       loadAlbums();
     } catch { toast.error('Failed to create album'); }
+    finally { setSubmitting(false); }
   };
 
   const handleDelete = async (album: Album) => {
@@ -95,7 +105,8 @@ export default function AlbumsView({ onSelectPhoto, addingPhotoIds, onAddComplet
   };
 
   const handleSaveEdit = async () => {
-    if (!editAlbum || !editName.trim()) return;
+    if (!editAlbum || !editName.trim() || submitting) return;
+    setSubmitting(true);
     try {
       await updateAlbum(editAlbum.id, editName.trim(), editDesc.trim());
       toast.success('Album updated');
@@ -107,6 +118,7 @@ export default function AlbumsView({ onSelectPhoto, addingPhotoIds, onAddComplet
         setSelectedAlbum({ ...selectedAlbum, name: editName.trim(), description: editDesc.trim() });
       }
     } catch { toast.error('Failed to update album'); }
+    finally { setSubmitting(false); }
   };
 
   const handleSetCover = async (photo: Photo) => {

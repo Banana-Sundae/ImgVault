@@ -3,16 +3,19 @@ import { MapContainer, TileLayer, Marker, Popup, useMap, CircleMarker } from 're
 import MarkerClusterGroup from 'react-leaflet-cluster';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
+import markerIcon from 'leaflet/dist/images/marker-icon.png';
+import markerShadow from 'leaflet/dist/images/marker-shadow.png';
 import type { Photo } from '@/lib/mock-data';
 import { fetchMapClusters, fetchMapCountries, fetchMapCities, type MapCluster } from '@/lib/api-client';
 import { Filter, X, Loader2 } from 'lucide-react';
 
-// Fix default marker icons for Leaflet + bundlers
+// Fix default marker icons for Leaflet + bundlers (bundled locally, no external CDN)
 delete (L.Icon.Default.prototype as any)._getIconUrl;
 L.Icon.Default.mergeOptions({
-  iconRetinaUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon-2x.png',
-  iconUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png',
-  shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
+  iconRetinaUrl: markerIcon2x,
+  iconUrl: markerIcon,
+  shadowUrl: markerShadow,
 });
 
 interface PhotoMapProps {
@@ -44,29 +47,38 @@ export default function PhotoMap({ photos, onSelect }: PhotoMapProps) {
   const [loading, setLoading] = useState(true);
   const [useClusterMode, setUseClusterMode] = useState(true);
 
-  // Load clusters from backend
+  // Load clusters from backend with cancellation guard
   useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     fetchMapClusters({ country: countryFilter || undefined, city: cityFilter || undefined })
       .then((data) => {
+        if (cancelled) return;
         setClusters(data.clusters);
         setUseClusterMode(true);
       })
       .catch(() => {
-        // Fallback: use individual photos
+        if (cancelled) return;
         setUseClusterMode(false);
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => { cancelled = true; };
   }, [countryFilter, cityFilter]);
 
   // Load countries on mount
   useEffect(() => {
-    fetchMapCountries().then(setCountries).catch(() => {});
+    let cancelled = false;
+    fetchMapCountries().then((c) => { if (!cancelled) setCountries(c); }).catch(() => {});
+    return () => { cancelled = true; };
   }, []);
 
   // Load cities when country changes
   useEffect(() => {
-    fetchMapCities(countryFilter || undefined).then(setCities).catch(() => {});
+    let cancelled = false;
+    fetchMapCities(countryFilter || undefined).then((c) => { if (!cancelled) setCities(c); }).catch(() => {});
+    return () => { cancelled = true; };
   }, [countryFilter]);
 
   // Fallback: filter photos client-side
@@ -90,9 +102,13 @@ export default function PhotoMap({ photos, onSelect }: PhotoMapProps) {
     ? clusters.reduce((sum, c) => sum + c.count, 0)
     : filteredPhotos.length;
 
-  const mapPoints = useClusterMode
-    ? clusters.map((c) => ({ lat: c.lat, lng: c.lng }))
-    : filteredPhotos.map((p) => ({ lat: p.metadata.gpsLat!, lng: p.metadata.gpsLng! }));
+  const mapPoints = useMemo(
+    () =>
+      useClusterMode
+        ? clusters.map((c) => ({ lat: c.lat, lng: c.lng }))
+        : filteredPhotos.map((p) => ({ lat: p.metadata.gpsLat!, lng: p.metadata.gpsLng! })),
+    [useClusterMode, clusters, filteredPhotos],
+  );
 
   if (geoPhotos.length === 0 && clusters.length === 0 && !loading) {
     return (
@@ -111,6 +127,7 @@ export default function PhotoMap({ photos, onSelect }: PhotoMapProps) {
 
   // Scale circle radius based on photo count
   const maxCount = Math.max(1, ...clusters.map((c) => c.count));
+  const locationCount = useClusterMode ? clusters.length : filteredPhotos.length;
 
   return (
     <div className="h-full flex flex-col fade-in">
@@ -120,7 +137,7 @@ export default function PhotoMap({ photos, onSelect }: PhotoMapProps) {
           {loading ? (
             <Loader2 className="h-3 w-3 animate-spin inline mr-1" />
           ) : null}
-          {totalPhotos} photos across {clusters.length} locations
+          {totalPhotos} photos across {locationCount} locations
         </span>
         <div className="ml-auto flex items-center gap-1.5">
           {hasFilters && (

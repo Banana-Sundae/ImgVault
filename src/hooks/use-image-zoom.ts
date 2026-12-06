@@ -140,14 +140,16 @@ export function useImageZoom() {
     if (e.touches.length !== 1) return;
     const now = Date.now();
     if (now - lastTap.current < 300) {
-      // Double tap detected
+      // Capture touch coordinates synchronously before the state updater runs
+      const touchX = e.touches[0].clientX;
+      const touchY = e.touches[0].clientY;
       setZoom((prev) => {
         if (prev.scale > 1.05) return { scale: 1, translateX: 0, translateY: 0 };
         const el = containerRef.current;
         if (!el) return { scale: 2.5, translateX: 0, translateY: 0 };
         const rect = el.getBoundingClientRect();
-        const cx = e.touches[0].clientX - rect.left - rect.width / 2;
-        const cy = e.touches[0].clientY - rect.top - rect.height / 2;
+        const cx = touchX - rect.left - rect.width / 2;
+        const cy = touchY - rect.top - rect.height / 2;
         const newScale = 2.5;
         const { tx, ty } = clampTranslate(-cx * (newScale - 1), -cy * (newScale - 1), newScale);
         return { scale: newScale, translateX: tx, translateY: ty };

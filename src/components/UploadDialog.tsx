@@ -83,7 +83,7 @@ function FolderPicker({ folders, value, onChange, onCreated, disabled }: {
 
   const handleCreate = async () => {
     const name = newName.trim();
-    if (!name) return;
+    if (!name || busy) return;
     setBusy(true);
     try {
       const path = await createLibraryFolder(value, name);
@@ -487,21 +487,37 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
 
   const startUploads = () => {
     // Pending items go to the folder chosen now
-    itemsRef.current = itemsRef.current.map((it) => (it.status === 'pending' ? { ...it, folder } : it));
-    setItems(itemsRef.current);
+    setItems((prev) => {
+      const next = prev.map((it) => (it.status === 'pending' ? { ...it, folder } : it));
+      itemsRef.current = next;
+      return next;
+    });
     pump();
   };
 
   const retry = (key: string) => {
-    itemsRef.current = itemsRef.current.map((it) => (it.key === key ? { ...it, status: 'pending', progress: 0, error: undefined } : it));
-    setItems(itemsRef.current);
+    setItems((prev) => {
+      const next = prev.map((it) => (it.key === key ? { ...it, status: 'pending' as const, progress: 0, error: undefined } : it));
+      itemsRef.current = next;
+      return next;
+    });
     if (running.current > 0) pump(); // otherwise waits for the Upload button
   };
 
   const removeItem = (key: string) => {
     controllers.current.get(key)?.abort();
+    itemsRef.current = itemsRef.current.filter((it) => it.key !== key);
     setItems((prev) => prev.filter((it) => it.key !== key));
   };
+
+  // Abort any in-flight file uploads if the dialog unmounts (e.g., idle logout)
+  useEffect(() => {
+    const ctrls = controllers.current;
+    return () => {
+      ctrls.forEach((c) => c.abort());
+      ctrls.clear();
+    };
+  }, []);
 
   const pendingCount = items.filter((it) => it.status === 'pending').length;
   const uploadingCount = items.filter((it) => it.status === 'uploading').length;
@@ -555,13 +571,22 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
   useEffect(() => { if (open) refreshJobs(); }, [open, refreshJobs]);
   useEffect(() => {
     if (!activeJobs) return;
-    const id = setInterval(refreshJobs, 1000);
-    return () => clearInterval(id);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      await refreshJobs();
+      if (!cancelled) timer = setTimeout(poll, 1000);
+    };
+    timer = setTimeout(poll, 1000);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, [activeJobs, refreshJobs]);
 
   const handleDownload = async () => {
     const link = url.trim();
-    if (!link) return;
+    if (!link || submitting) return;
     setSubmitting(true);
     try {
       const job = await startUrlDownload(link, folder, userSubfolder);

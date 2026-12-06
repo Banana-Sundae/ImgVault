@@ -196,8 +196,6 @@ export default function RedditSettings() {
               </label>
             )}
 
-            {error && <p className="text-xs text-destructive">{error}</p>}
-
             <div className="flex flex-wrap items-center gap-2">
               <button type="submit" className={primaryBtn} disabled={busy}>
                 {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
@@ -220,6 +218,7 @@ export default function RedditSettings() {
           </form>
         )}
 
+        {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
         {notice && <p className="text-xs text-primary">{notice}</p>}
 
         {login && !login.usingApiApp && (

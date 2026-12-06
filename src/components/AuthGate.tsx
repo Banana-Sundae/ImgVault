@@ -45,7 +45,10 @@ export default function AuthGate({ children }: { children: ReactNode }) {
 
   // Any API call that comes back "not logged in" → login page
   useEffect(() => {
-    const onUnauthorized = () => setState('login');
+    const onUnauthorized = () => {
+      setLoginOn(true);
+      setState('login');
+    };
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, []);
@@ -110,6 +113,7 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     return (
       <LoginPage
         onSuccess={() => {
+          setLoginOn(true);
           setSession((s) => s + 1);
           setState('ok');
         }}

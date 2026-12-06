@@ -37,20 +37,26 @@ export default function LoginSettings() {
   const [confirm, setConfirm] = useState('');
   const [current, setCurrent] = useState('');
 
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+
   const refresh = async () => {
     const st = await fetchAuthStatus();
     setStatus(st);
+    setLoadError(!st);
+    setLoading(false);
     setUsername(st?.username || '');
+    return st;
   };
   useEffect(() => { refresh(); }, []);
 
-  const reset = (nextMode: typeof mode = 'idle') => {
+  const reset = (nextMode: typeof mode = 'idle', nextUsername?: string) => {
     setMode(nextMode);
     setError(null);
     setPassword('');
     setConfirm('');
     setCurrent('');
-    setUsername(status?.username || '');
+    setUsername(nextUsername !== undefined ? nextUsername : (status?.username || ''));
   };
 
   const validateNew = (required: boolean): string | null => {
@@ -73,8 +79,8 @@ export default function LoginSettings() {
       setCurrent('');
       return;
     }
-    await refresh();
-    reset();
+    const st = await refresh();
+    reset('idle', st?.username || '');
     setNotice(success);
   };
 
@@ -108,11 +114,23 @@ export default function LoginSettings() {
     window.location.reload();
   };
 
-  if (!status) {
+  if (loading) {
     return (
       <section className="space-y-3">
         <h2 className="text-sm font-semibold text-foreground">Account</h2>
         <div className="rounded-lg border border-border bg-surface p-3 text-sm text-muted-foreground">Loading…</div>
+      </section>
+    );
+  }
+
+  if (loadError || !status) {
+    return (
+      <section className="space-y-3">
+        <h2 className="text-sm font-semibold text-foreground">Account</h2>
+        <div className="rounded-lg border border-border bg-surface p-3 text-sm text-destructive flex items-center justify-between gap-2">
+          <span>Could not check login status.</span>
+          <button type="button" onClick={() => { setLoading(true); refresh(); }} className="text-xs underline">Retry</button>
+        </div>
       </section>
     );
   }

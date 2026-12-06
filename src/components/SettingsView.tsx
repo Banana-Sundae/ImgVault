@@ -64,14 +64,22 @@ export default function SettingsView({ onSelectPhoto }: SettingsViewProps) {
     try {
       const s = await fetchIndexStatus();
       setIndexStatus(s);
-    } catch { /* ignore */ }
+      return s;
+    } catch {
+      return null;
+    }
   }, []);
 
+  // Poll on mount and while an index is actively running on the general tab
   useEffect(() => {
     pollIndex();
+  }, [pollIndex]);
+
+  useEffect(() => {
+    if (tab !== 'general' || (!indexStatus.running && !reindexing)) return;
     const id = setInterval(pollIndex, 3000);
     return () => clearInterval(id);
-  }, [pollIndex]);
+  }, [tab, indexStatus.running, reindexing, pollIndex]);
 
   useEffect(() => {
     if (wasRunningRef.current && !indexStatus.running) {
@@ -85,7 +93,8 @@ export default function SettingsView({ onSelectPhoto }: SettingsViewProps) {
     setReindexing(true);
     try {
       await triggerReindex();
-      await pollIndex();
+      const s = await pollIndex();
+      if (s && !s.running) setReindexing(false);
       toast.success('Full reindexing started');
     } catch {
       toast.error('Failed to start reindex');
@@ -98,7 +107,8 @@ export default function SettingsView({ onSelectPhoto }: SettingsViewProps) {
     setReindexing(true);
     try {
       await triggerQuickReindex();
-      await pollIndex();
+      const s = await pollIndex();
+      if (s && !s.running) setReindexing(false);
       toast.success('Quick reindexing started — only new photos will be scanned');
     } catch {
       toast.error('Failed to start quick reindex');
@@ -112,6 +122,7 @@ export default function SettingsView({ onSelectPhoto }: SettingsViewProps) {
       .then(s => {
         if (s.geocode_language) setGeocodeLang(s.geocode_language);
       })
+      .catch(console.error)
       .finally(() => setLoadingSettings(false));
   }, []);
 
@@ -123,12 +134,14 @@ export default function SettingsView({ onSelectPhoto }: SettingsViewProps) {
   }, [tab, stats]);
 
   const handleLangChange = async (lang: string) => {
+    const prev = geocodeLang;
     setGeocodeLang(lang);
     setSaving(true);
     try {
       await updateSetting('geocode_language', lang);
       toast.success('Location language updated. Run a full reindex to apply to existing photos.');
     } catch {
+      setGeocodeLang(prev);
       toast.error('Failed to save setting');
     } finally {
       setSaving(false);
@@ -276,10 +289,18 @@ export default function SettingsView({ onSelectPhoto }: SettingsViewProps) {
                 {indexStatus.running && (
                   <div className="space-y-1">
                     <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                      <div className="h-full bg-primary transition-all duration-700 ease-out" style={{ width: '100%' }} />
+                      <div
+                        className="h-full bg-primary transition-all duration-700 ease-out"
+                        style={{
+                          width: indexStatus.total > 0
+                            ? `${Math.min(100, Math.round((indexStatus.progress / indexStatus.total) * 100))}%`
+                            : '100%',
+                        }}
+                      />
                     </div>
                     <p className="text-xs text-muted-foreground tabular-nums">
-                      {indexStatus.progress.toLocaleString()} files processed
+                      {indexStatus.progress.toLocaleString()}
+                      {indexStatus.total > 0 ? ` / ${indexStatus.total.toLocaleString()}` : ''} files processed
                     </p>
                   </div>
                 )}
@@ -295,7 +316,7 @@ export default function SettingsView({ onSelectPhoto }: SettingsViewProps) {
 
         {tab === 'cleanup' && (
           <div className="h-full -mx-3 sm:-mx-5">
-            <CleanupView onSelect={onSelectPhoto} />
+            <CleanupView onSelect={onSelectPhoto ?? (() => {})} />
           </div>
         )}
 

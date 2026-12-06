@@ -91,30 +91,70 @@ export default function Index() {
     seed: effectiveSort === 'random' ? randomSeed : undefined,
   }), [selectedFolder, debouncedQuery, typeFilter, effectiveSort, sortOrder, randomSeed]);
 
-  // Load first page when filters change
-  const loadPhotos = useCallback(async () => {
-    setLoading(true);
+  // Track active loadPhotos request so stale responses don't overwrite newer filters
+  const loadGenRef = useRef(0);
+
+  // Load first page when filters change; pass silent=true for background refreshes
+  const loadPhotos = useCallback(async (opts?: { silent?: boolean }) => {
+    const gen = ++loadGenRef.current;
+    if (!opts?.silent) setLoading(true);
     try {
       const result = await fetchPhotos({ ...apiParams, limit: PAGE_SIZE, offset: 0 });
+      if (gen !== loadGenRef.current) return;
       setPhotos(result.items);
       setTotalCount(result.total);
-
-      const mapResult = await fetchMapPhotos({ ...apiParams, limit: 20000 });
-      setMapPhotos(mapResult.items);
     } catch (e) {
-      console.error('Failed to load photos:', e);
+      if (gen === loadGenRef.current) {
+        console.error('Failed to load photos:', e);
+      }
     } finally {
-      setLoading(false);
+      if (!opts?.silent && gen === loadGenRef.current) setLoading(false);
     }
   }, [apiParams]);
+
+  // Load map photos only when Map view is active (decoupled from sort/order/type)
+  const mapGenRef = useRef(0);
+  const loadMapPhotos = useCallback(async () => {
+    const gen = ++mapGenRef.current;
+    try {
+      const mapResult = await fetchMapPhotos({
+        folder: selectedFolder || undefined,
+        query: debouncedQuery || undefined,
+        limit: 20000,
+      });
+      if (gen !== mapGenRef.current) return;
+      setMapPhotos(mapResult.items);
+    } catch (e) {
+      if (gen === mapGenRef.current) {
+        console.error('Failed to load map photos:', e);
+      }
+    }
+  }, [selectedFolder, debouncedQuery]);
+
+  useEffect(() => {
+    if (viewMode === 'map') {
+      loadMapPhotos();
+    }
+  }, [viewMode, loadMapPhotos]);
+
+  // Clear selection when filter or view changes so hidden items aren't accidentally deleted
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [selectedFolder, debouncedQuery, typeFilter, viewMode]);
 
   // Load next page (infinite scroll)
   const loadMore = useCallback(async () => {
     if (loadingMore || photos.length >= totalCount) return;
+    const gen = loadGenRef.current;
     setLoadingMore(true);
     try {
       const result = await fetchPhotos({ ...apiParams, limit: PAGE_SIZE, offset: photos.length });
-      setPhotos(prev => [...prev, ...result.items]);
+      if (gen !== loadGenRef.current) return;
+      setPhotos(prev => {
+        const seen = new Set(prev.map(p => p.id));
+        const next = result.items.filter(p => !seen.has(p.id));
+        return next.length > 0 ? [...prev, ...next] : prev;
+      });
     } catch (e) {
       console.error('Failed to load more photos:', e);
     } finally {
@@ -154,12 +194,13 @@ export default function Index() {
     loadPhotos();
   }, [loadPhotos]);
 
-  // New media landed (upload or download): refresh the grid, folder tree and stats
+  // New media landed (upload or download): silently refresh so scroll/view isn't destroyed
   const refreshAfterUpload = useCallback(() => {
-    loadPhotos();
+    loadPhotos({ silent: true });
+    if (viewMode === 'map') loadMapPhotos();
     fetchFolders().then(setFolders).catch(console.error);
     setStats(null);
-  }, [loadPhotos]);
+  }, [loadPhotos, loadMapPhotos, viewMode]);
 
   // Load stats from server when switching to stats view
   useEffect(() => {
@@ -172,18 +213,23 @@ export default function Index() {
   // scrolled so far), then select them all. Clicking again clears the selection.
   const [selectAllBusy, setSelectAllBusy] = useState(false);
   const handleSelectAll = async () => {
-    if (selectedIds.size > 0 && selectedIds.size >= totalCount) {
+    const targetCap = Math.min(totalCount, 50000);
+    if (selectedIds.size > 0 && selectedIds.size >= targetCap) {
       setSelectedIds(new Set());
       return;
     }
+    const gen = loadGenRef.current;
     setSelectAllBusy(true);
     try {
       let all = photos;
-      if (photos.length < totalCount) {
-        const result = await fetchPhotos({ ...apiParams, limit: Math.min(totalCount - photos.length, 50000), offset: photos.length });
-        all = [...photos, ...result.items];
+      if (photos.length < targetCap) {
+        const result = await fetchPhotos({ ...apiParams, limit: targetCap - photos.length, offset: photos.length });
+        if (gen !== loadGenRef.current) return;
+        const seen = new Set(photos.map(p => p.id));
+        all = [...photos, ...result.items.filter(p => !seen.has(p.id))];
         setPhotos(all);
       }
+      if (gen !== loadGenRef.current) return;
       setSelectedIds(new Set(all.map(p => p.id)));
     } catch (e) {
       console.error('Failed to load all photos for select all:', e);
@@ -211,7 +257,7 @@ export default function Index() {
       await deletePhotos(Array.from(selectedIds));
       setPhotos(prev => prev.filter(p => !selectedIds.has(p.id)));
       setMapPhotos(prev => prev.filter(p => !selectedIds.has(p.id)));
-      setTotalCount(prev => prev - selectedIds.size);
+      setTotalCount(prev => Math.max(0, prev - selectedIds.size));
       toast.success(`${selectedIds.size} file(s) moved to trash`);
       setSelectedIds(new Set());
     } catch {

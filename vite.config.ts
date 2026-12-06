@@ -32,7 +32,7 @@ export default defineConfig(({ mode }) => ({
         globPatterns: ["**/*.{js,css,html,ico,png,svg,woff2}"],
         runtimeCaching: [
           {
-            urlPattern: /^\/api\/thumbnails\//,
+            urlPattern: ({ url }) => url.pathname.startsWith('/api/thumbnails/'),
             handler: 'CacheFirst',
             options: {
               cacheName: 'thumbnail-cache',
@@ -46,7 +46,7 @@ export default defineConfig(({ mode }) => ({
             },
           },
           {
-            urlPattern: /^\/api\/(stats|folders|map-countries|map-cities)/,
+            urlPattern: ({ url }) => /^\/api\/(stats|folders|map-countries|map-cities)/.test(url.pathname),
             handler: 'StaleWhileRevalidate',
             options: {
               cacheName: 'api-cache',

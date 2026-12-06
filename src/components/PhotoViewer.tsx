@@ -104,13 +104,14 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
       const el = fullscreenElement();
       if (!el) {
         // Left browser fullscreen (Esc, system gesture): leave our mode too
+        if (hideTimer.current) clearTimeout(hideTimer.current);
         setFullscreen(false);
         setChromeVisible(true);
       } else if (el.tagName === 'VIDEO' && rootRef.current) {
-        // The browser's own video fullscreen (e.g. Firefox's button): swap it for the
-        // viewer's, which keeps navigation. If that isn't allowed, the native one stays.
-        exitDocumentFullscreen().then(() => {
-          if (rootRef.current) requestElementFullscreen(rootRef.current).then((ok) => { if (ok) { setFullscreen(true); showChrome(); } });
+        // Try requesting fullscreen on the viewer directly so if the browser rejects it
+        // (no user gesture), native video fullscreen remains active instead of exiting.
+        requestElementFullscreen(rootRef.current).then((ok) => {
+          if (ok) { setFullscreen(true); showChrome(); }
         });
       }
     };
@@ -123,9 +124,12 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
   }, [showChrome]);
 
   // Leaving the viewer always leaves fullscreen
-  useEffect(() => () => {
-    if (hideTimer.current) clearTimeout(hideTimer.current);
-    if (fullscreenElement() === rootRef.current) exitDocumentFullscreen();
+  useEffect(() => {
+    const root = rootRef.current;
+    return () => {
+      if (hideTimer.current) clearTimeout(hideTimer.current);
+      if (root && fullscreenElement() === root) exitDocumentFullscreen();
+    };
   }, []);
 
   const { containerRef, zoom, isZoomed, resetZoom, imageStyle, handlers: zoomHandlers } = useImageZoom();
@@ -168,10 +172,15 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === 'Escape') {
         if (isZoomed) { resetZoom(); } else if (fullscreen) { exitFullscreen(); } else { onClose(); }
+        return;
       }
-      if (e.key === 'f') toggleFullscreen();
+      if (e.key === 'f') {
+        toggleFullscreen();
+        return;
+      }
       if (!isZoomed) {
         if (e.key === 'ArrowLeft') goPrev();
         if (e.key === 'ArrowRight') goNext();
@@ -333,9 +342,9 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
       <div
         className="flex-1 flex min-h-0 relative"
         onClick={(e) => e.stopPropagation()}
-        onTouchStart={(e) => { handleTouchStart(e); zoomHandlers.onTouchStart(e); }}
-        onTouchMove={(e) => { handleTouchMove(e); zoomHandlers.onTouchMove(e); }}
-        onTouchEnd={() => { handleTouchEnd(); zoomHandlers.onTouchEnd(); }}
+        onTouchStart={(e) => { handleTouchStart(e); if (photo.type !== 'video') zoomHandlers.onTouchStart(e); }}
+        onTouchMove={(e) => { handleTouchMove(e); if (photo.type !== 'video') zoomHandlers.onTouchMove(e); }}
+        onTouchEnd={() => { handleTouchEnd(); if (photo.type !== 'video') zoomHandlers.onTouchEnd(); }}
       >
         {/* Desktop prev/next buttons — hidden when zoomed */}
         {hasPrev && !isZoomed && (

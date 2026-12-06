@@ -477,6 +477,9 @@ async function uploadApi<T>(input: string, init?: RequestInit): Promise<T> {
   }
   const body = isJsonResponse(res) ? await res.json().catch(() => null) : null;
   if (!res.ok) throw new Error(body?.detail || `Request failed: ${res.status}`);
+  if (res.status !== 204 && body === null) {
+    throw new Error('API returned non-JSON response');
+  }
   return body as T;
 }
 
@@ -513,15 +516,22 @@ export function uploadFile(
   signal?: AbortSignal,
 ): Promise<UploadResult> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Upload cancelled', 'AbortError'));
+      return;
+    }
     const params = new URLSearchParams({ filename: file.name, folder });
     if (file.lastModified) params.set('last_modified', String(file.lastModified));
     const xhr = new XMLHttpRequest();
+    const onAbort = () => xhr.abort();
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
     xhr.open('POST', `${API_BASE}/upload?${params}`);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
     };
     xhr.onload = () => {
+      cleanup();
       let body: { detail?: string } | null = null;
       try { body = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
       if (xhr.status === 401) {
@@ -535,9 +545,15 @@ export function uploadFile(
         reject(new Error(body?.detail || `Upload failed (${xhr.status})`));
       }
     };
-    xhr.onerror = () => reject(new Error('Network error'));
-    xhr.onabort = () => reject(new DOMException('Upload cancelled', 'AbortError'));
-    signal?.addEventListener('abort', () => xhr.abort());
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error('Network error'));
+    };
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException('Upload cancelled', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     xhr.send(file);
   });
 }
