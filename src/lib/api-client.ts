@@ -550,8 +550,11 @@ export interface RedditProgress {
   postsChecked: number;
   filesSaved: number;
   alreadyDownloaded: number;
+  /** Unavailable links (deleted, removed, not a photo/video) */
   skipped: number;
   failed: number;
+  /** Crossposts, reposts and files whose exact content was already in the library */
+  duplicates: number;
   /** Title of the post being downloaded right now */
   current: string | null;
 }
@@ -581,11 +584,16 @@ export interface DownloadJob {
  * Download a video (YouTube and other sites, via yt-dlp) or a direct media link into a folder.
  * A Reddit profile link downloads everything that user has posted, into a subfolder named after them.
  */
-export async function startUrlDownload(url: string, folder: string): Promise<DownloadJob> {
+export async function startUrlDownload(
+  url: string,
+  folder: string,
+  /** Reddit profiles: save into a subfolder named after the user (default) or straight into `folder` */
+  userSubfolder = true,
+): Promise<DownloadJob> {
   return uploadApi(`${API_BASE}/upload/url`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url, folder }),
+    body: JSON.stringify({ url, folder, user_subfolder: userSubfolder }),
   });
 }
 

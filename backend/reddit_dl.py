@@ -21,6 +21,10 @@ sort properly in ImgVault's timeline. Finished posts are listed in
 ".reddit-archive.txt" in the output folder, so running the script again only
 fetches what's new (add --update to stop at the first post already downloaded).
 
+Duplicates: crossposts and repeat posts of the same upload or link are downloaded
+once, and a file whose exact content is already in the output folder (in ImgVault:
+anywhere in the library) is not kept.
+
 Reddit limits a listing to about 1000 posts; use --sort top/controversial with
 --time all to reach older posts beyond that.
 
@@ -180,6 +184,41 @@ class Media:
     url: str
     via_ytdlp: bool             # False: plain file download
     allow_generic: bool = False  # let yt-dlp's catch-all extractor handle it (e.g. raw HLS links)
+    key: str = ""               # identifies the media itself, whichever post links to it
+
+    def __post_init__(self):
+        if not self.key:
+            self.key = media_key(self.url)
+
+
+_TRACKING_PARAMS = re.compile(r"^(utm_\w+|ref|ref_src|ref_source|si|share_id|feature)$", re.I)
+
+
+def media_key(url: str) -> str:
+    """A stable name for the file behind a link, so a crosspost or repost of the same
+    upload is recognised: i.redd.it/abc.jpg, preview.redd.it/abc.jpg?width=… → reddit:abc."""
+    u = urllib.parse.urlparse(url)
+    host = re.sub(r"^(www|old|new|m|i|preview|external-preview)\.", "", u.netloc.lower())
+    stem = os.path.splitext(u.path.rstrip("/").split("/")[-1])[0]
+    if host == "redd.it" and stem:
+        return f"reddit:{stem}"
+    if host == "v.redd.it" and stem:
+        return f"vreddit:{stem}"
+    if host == "imgur.com" and stem and re.fullmatch(r"\w{5,8}", stem) and "/" not in u.path.strip("/"):
+        return f"imgur:{stem}"
+    query = urllib.parse.urlencode(sorted(
+        (k, v) for k, v in urllib.parse.parse_qsl(u.query) if not _TRACKING_PARAMS.match(k)
+    ))
+    return f"url:{host}{u.path.rstrip('/')}" + (f"?{query}" if query else "")
+
+
+def _reddit_video_id(post: dict) -> str:
+    for url in (post.get("url_overridden_by_dest"), post.get("url"),
+                ((post.get("secure_media") or post.get("media") or {}).get("reddit_video") or {}).get("fallback_url")):
+        m = re.search(r"v\.redd\.it/(\w+)", url or "")
+        if m:
+            return m.group(1)
+    return post.get("id", "")
 
 
 def media_in_post(post: dict) -> list[Media]:
@@ -198,7 +237,7 @@ def media_in_post(post: dict) -> list[Media]:
 
     # Reddit-hosted video: yt-dlp fetches the best stream and merges the audio track
     if post.get("is_video") or host == "v.redd.it" or (post.get("secure_media") or {}).get("reddit_video"):
-        return [Media(permalink, via_ytdlp=True)]
+        return [Media(permalink, via_ytdlp=True, key=f"vreddit:{_reddit_video_id(post)}")]
 
     if post.get("is_self") or not url:
         return []
@@ -242,11 +281,11 @@ def _gallery_media(post: dict) -> list[Media]:
         elif kind == "AnimatedImage":
             url = source.get("mp4") or source.get("gif")
             if url:
-                items.append(Media(url, via_ytdlp=False))
+                items.append(Media(url, via_ytdlp=False, key=f"reddit:{media_id}"))
         elif kind == "RedditVideo":
             url = m.get("hlsUrl") or m.get("dashUrl")
             if url:
-                items.append(Media(url, via_ytdlp=True, allow_generic=True))
+                items.append(Media(url, via_ytdlp=True, allow_generic=True, key=f"reddit:{media_id}"))
     return items
 
 
@@ -308,13 +347,21 @@ class ProfileDownloader:
       log(msg, is_error)   – one line of progress text
       on_file(path)        – a finished file is in place (ImgVault indexes it here)
       should_cancel()      – checked between and during downloads
+      find_duplicate(path) – extra place to look for a file with exactly the same content
+                             (ImgVault checks the whole library); out_dir itself is
+                             always checked. A duplicate new file is deleted.
+
+    Duplicates are avoided twice over: media already downloaded through another post
+    (crossposts, the same link posted again) is skipped before downloading, and a file
+    whose content is already there (re-uploads) is deleted right after.
     """
 
     def __init__(self, user: str, out_dir: str, opts: Optional[Options] = None, *,
                  reddit: Optional[Reddit] = None,
                  log: Optional[Callable[[str, bool], None]] = None,
                  on_file: Optional[Callable[[str], None]] = None,
-                 should_cancel: Optional[Callable[[], bool]] = None):
+                 should_cancel: Optional[Callable[[], bool]] = None,
+                 find_duplicate: Optional[Callable[[str], Optional[str]]] = None):
         self.user = user
         self.out_dir = out_dir
         self.opts = opts or Options()
@@ -322,8 +369,10 @@ class ProfileDownloader:
         self._log = log or (lambda msg, err=False: None)
         self._on_file = on_file or (lambda path: None)
         self._should_cancel = should_cancel or (lambda: False)
+        self._folder_index = FolderContentIndex(out_dir)
+        self._find_elsewhere = find_duplicate
         self.archive_path = os.path.join(out_dir, ARCHIVE_NAME)
-        self.stats = {"posts": 0, "files": 0, "skipped": 0, "failed": 0, "already": 0}
+        self.stats = {"posts": 0, "files": 0, "skipped": 0, "failed": 0, "already": 0, "duplicates": 0}
         self.current: Optional[str] = None
         self.files: list[str] = []
 
@@ -336,7 +385,7 @@ class ProfileDownloader:
         o = self.opts
         if not o.dry_run:
             os.makedirs(self.out_dir, exist_ok=True)
-        archive = load_archive(self.archive_path)
+        archive = self._archive = load_archive(self.archive_path)
         reddit = self._reddit or reddit_from_env(o.verbose)
         seen: set[str] = set()
 
@@ -374,8 +423,7 @@ class ProfileDownloader:
                 continue
 
             if self._download_post(post, media):   # failed posts are retried on the next run
-                add_to_archive(self.archive_path, post_id)
-                archive.add(post_id)
+                self._remember(post_id)
 
         self.current = None
         return self.stats
@@ -385,6 +433,10 @@ class ProfileDownloader:
         mtime = float(post.get("created_utc") or 0)
         for i, m in enumerate(media, 1):
             self._check_cancel()
+            if f"m:{m.key}" in self._archive:
+                self.stats["duplicates"] += 1
+                self._log(f"    already downloaded through another post: {m.url}", False)
+                continue
             base = file_base(post, self.out_dir, i if len(media) > 1 else None)
             try:
                 files = self._download_ytdlp(m, base) if m.via_ytdlp else self._download_direct(m.url, base)
@@ -400,6 +452,17 @@ class ProfileDownloader:
                 self._log(f"    FAILED {m.url}: {_clean_error(e)}", True)
                 continue
             for f in files:
+                existing = None
+                try:
+                    existing = self._folder_index.find(f) or (
+                        self._find_elsewhere(f) if self._find_elsewhere else None)
+                except Exception as e:
+                    self._log(f"    duplicate check failed for {os.path.basename(f)}: {e}", True)
+                if existing:
+                    os.remove(f)
+                    self.stats["duplicates"] += 1
+                    self._log(f"    duplicate of {existing}, not kept", False)
+                    continue
                 if mtime:
                     try:
                         os.utime(f, (mtime, mtime))
@@ -407,9 +470,16 @@ class ProfileDownloader:
                         pass
                 self.stats["files"] += 1
                 self.files.append(f)
+                self._folder_index.add(f)
                 self._log(f"    saved {os.path.basename(f)}", False)
                 self._on_file(f)
+            self._remember(f"m:{m.key}")
         return ok
+
+    def _remember(self, entry: str) -> None:
+        if entry not in self._archive:
+            add_to_archive(self.archive_path, entry)
+            self._archive.add(entry)
 
     def _download_direct(self, url: str, dest_base: str) -> list[str]:
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -535,6 +605,42 @@ def file_base(post: dict, out_dir: str, index: Optional[int]) -> str:
     return os.path.join(out_dir, name)
 
 
+class FolderContentIndex:
+    """Finds a file in a folder with exactly the same content as a new one. Only file sizes
+    are read up front; contents are compared only when sizes match."""
+
+    def __init__(self, folder: str):
+        self.folder = folder
+        self._by_size: Optional[dict[int, list[str]]] = None
+
+    def _load(self) -> dict[int, list[str]]:
+        if self._by_size is None:
+            self._by_size = {}
+            if os.path.isdir(self.folder):
+                for entry in os.scandir(self.folder):
+                    if entry.is_file() and _ext_of(entry.name) in MEDIA_EXTS:
+                        self._by_size.setdefault(entry.stat().st_size, []).append(entry.path)
+        return self._by_size
+
+    def add(self, path: str) -> None:
+        bucket = self._load().setdefault(os.path.getsize(path), [])
+        if path not in bucket:
+            bucket.append(path)
+
+    def find(self, path: str) -> Optional[str]:
+        for other in self._load().get(os.path.getsize(path), []):
+            if other != path and os.path.exists(other) and same_content(path, other):
+                return os.path.basename(other)
+        return None
+
+
+def same_content(a: str, b: str) -> bool:
+    import filecmp
+    return filecmp.cmp(a, b, shallow=False)
+
+
+# The archive is a text file with one entry per line: a post id for each finished post,
+# and "m:<media key>" for each photo/video handled (so other posts linking it are skipped).
 def load_archive(path: str) -> set[str]:
     if not os.path.exists(path):
         return set()
@@ -636,7 +742,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 130
 
     print(f"\nDone: {stats['posts']} posts checked, {stats['files']} files saved, "
-          f"{stats['already']} already downloaded, {stats['skipped']} skipped, {stats['failed']} failed.")
+          f"{stats['already']} already downloaded, {stats['duplicates']} duplicates skipped, "
+          f"{stats['skipped']} unavailable, {stats['failed']} failed.")
     return 1 if stats["failed"] else 0
 
 

@@ -16,6 +16,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   fetchLibraryFolders, createLibraryFolder, uploadFile, startUrlDownload,
   fetchDownloadJobs, cancelDownloadJob, type DownloadJob,
@@ -207,7 +208,8 @@ function StatusIcon({ status }: { status: ItemStatus | DownloadJob['status'] }) 
 function RedditJobRow({ job, running, onCancel }: { job: DownloadJob; running: boolean; onCancel: () => void }) {
   const r = job.reddit!;
   const notes = [
-    r.alreadyDownloaded ? `${r.alreadyDownloaded.toLocaleString()} already downloaded` : '',
+    r.alreadyDownloaded ? `${r.alreadyDownloaded.toLocaleString()} posts already downloaded` : '',
+    r.duplicates ? `${plural(r.duplicates, 'duplicate')} skipped` : '',
     r.skipped ? `${r.skipped.toLocaleString()} unavailable` : '',
   ].filter(Boolean).join(' · ');
   return (
@@ -222,6 +224,7 @@ function RedditJobRow({ job, running, onCancel }: { job: DownloadJob; running: b
           <>
             <p className="text-[10px] text-muted-foreground tabular-nums">
               {plural(r.filesSaved, 'file')} saved · {plural(r.postsChecked, 'post')} checked
+              {r.duplicates ? ` · ${plural(r.duplicates, 'duplicate')} skipped` : ''}
             </p>
             {r.current && <p className="text-[10px] text-muted-foreground truncate" title={r.current}>{r.current}</p>}
           </>
@@ -386,6 +389,7 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
   const jobFiles = useRef(new Map<string, number>());
   const lastLiveRefresh = useRef(0);
   const redditUser = redditProfileUser(url);
+  const [userSubfolder, setUserSubfolder] = useState(true);
   const activeJobs = jobs.some((j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'processing');
 
   const refreshJobs = useCallback(async () => {
@@ -434,7 +438,7 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
     if (!link) return;
     setSubmitting(true);
     try {
-      const job = await startUrlDownload(link, folder);
+      const job = await startUrlDownload(link, folder, userSubfolder);
       jobStatus.current.set(job.id, job.status);
       setJobs((prev) => [job, ...prev]);
       setUrl('');
@@ -595,11 +599,24 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
               </Button>
             </div>
             {redditUser ? (
-              <p className="text-[11px] text-foreground -mt-1 rounded-md bg-primary/10 px-2 py-1.5">
-                Reddit profile: every photo and video <span className="font-medium">u/{redditUser}</span> has posted
-                is saved into a <span className="font-medium">{redditUser}</span> folder inside “{folderLabel(folder)}”.
-                Posts already downloaded there are skipped, so run it again later to get only what's new.
-              </p>
+              <div className="-mt-1 rounded-md bg-primary/10 px-2 py-1.5 space-y-1.5">
+                <p className="text-[11px] text-foreground">
+                  Reddit profile: every photo and video <span className="font-medium">u/{redditUser}</span> has posted
+                  is saved into {userSubfolder
+                    ? <>a <span className="font-medium">{redditUser}</span> folder inside “{folderLabel(folder)}”</>
+                    : <>“{folderLabel(folder)}”</>}.
+                  Posts already downloaded there, crossposts and anything already in your library are skipped,
+                  so run it again later to get only what's new.
+                </p>
+                <label className="flex items-center gap-2 text-[11px] text-foreground cursor-pointer select-none">
+                  <Checkbox
+                    checked={userSubfolder}
+                    onCheckedChange={(v) => setUserSubfolder(v === true)}
+                    className="h-3.5 w-3.5"
+                  />
+                  Put them in a folder named after the user
+                </label>
+              </div>
             ) : (
               <p className="text-[11px] text-muted-foreground -mt-1">
                 Works with YouTube and the many other sites yt-dlp supports, or a direct link to a photo or video.

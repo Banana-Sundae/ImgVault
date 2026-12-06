@@ -218,6 +218,7 @@ class DownloadJob:
                 "alreadyDownloaded": stats.get("already", 0),
                 "skipped": stats.get("skipped", 0),
                 "failed": stats.get("failed", 0),
+                "duplicates": stats.get("duplicates", 0),
                 "current": self.reddit.current if self.reddit else None,
             }
         return {
@@ -244,20 +245,23 @@ class DownloadJob:
 class DownloadManager:
     """Runs yt-dlp downloads in a small thread pool and keeps their status for polling."""
 
-    def __init__(self, on_file_ready: Callable[[str], Optional[str]]):
+    def __init__(self, on_file_ready: Callable[[str], Optional[str]],
+                 find_library_copy: Optional[Callable[[str], Optional[str]]] = None):
         # on_file_ready(abs_path) indexes the file and returns its photo id
         self._on_file_ready = on_file_ready
+        # find_library_copy(abs_path) → library path of a file with the same content, or None
+        self._find_library_copy = find_library_copy
         self._jobs: dict[str, DownloadJob] = {}
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_DOWNLOADS, thread_name_prefix="download")
 
-    def start(self, url: str, folder: Optional[str]) -> DownloadJob:
+    def start(self, url: str, folder: Optional[str], user_subfolder: bool = True) -> DownloadJob:
         url = (url or "").strip()
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise UploadError("Enter a full http:// or https:// link")
         reddit_user = reddit_dl.profile_user_from_url(url)
-        if reddit_user:
+        if reddit_user and user_subfolder:
             folder_abs, folder_rel = self._reddit_folder(folder, reddit_user)
         else:
             folder_abs, folder_rel = resolve_folder(folder)
@@ -268,7 +272,7 @@ class DownloadManager:
                 j.kind == "reddit" and j.folder_abs == folder_abs and not j.finished
                 for j in self._jobs.values()
             ):
-                raise UploadError(f"u/{reddit_user} is already being downloaded into that folder")
+                raise UploadError("A Reddit profile is already being downloaded into that folder")
             self._jobs[job.id] = job
         self._pool.submit(self._run, job)
         return job
@@ -383,6 +387,7 @@ class DownloadManager:
         job.reddit = reddit_dl.ProfileDownloader(
             job.reddit_user, job.folder_abs, reddit_dl.Options(work_dir=work_dir),
             log=log, on_file=on_file, should_cancel=lambda: job.cancel_requested,
+            find_duplicate=self._library_copy,
         )
         try:
             stats = job.reddit.run()
@@ -399,6 +404,9 @@ class DownloadManager:
         except Exception as e:
             job.status, job.error = "error", _friendly_error(e)
             logger.warning(f"Reddit download failed for u/{job.reddit_user}: {e}")
+
+    def _library_copy(self, path: str) -> Optional[str]:
+        return self._find_library_copy(path) if self._find_library_copy else None
 
     def _download(self, job: DownloadJob, work_dir: str) -> tuple[list[str], dict]:
         import yt_dlp

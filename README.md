@@ -30,7 +30,7 @@ A self-hosted photo and video management application designed for **Unraid** and
 - **Trash / Recycle Bin** — Soft-delete with auto-purge after 30 days
 - **Upload** — Add photos and videos from any device straight into your library folders (drag & drop, any file size, streamed to disk), pick the destination folder or create a new one; files are indexed immediately
 - **Download from a link** — Paste a YouTube link (or one from the many other sites [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports, or a direct link to a photo/video) and it is downloaded as MP4 into the folder you choose, with live progress
-- **Download a Reddit profile** — Paste a Reddit profile link into Upload → From link and every photo and video that user has posted (galleries, Reddit videos, Imgur, Redgifs, YouTube and other links via yt-dlp) is saved into a folder named after them; run it again later to get only new posts. Also available as a command-line script — see [Downloading a Reddit profile](#downloading-a-reddit-profile)
+- **Download a Reddit profile** — Paste a Reddit profile link into Upload → From link and every photo and video that user has posted (galleries, Reddit videos, Imgur, Redgifs, YouTube and other links via yt-dlp) is saved into a folder named after them (or straight into a folder you choose); crossposts, reposts and anything already in your library are skipped, and running it again gets only new posts. Also available as a command-line script — see [Downloading a Reddit profile](#downloading-a-reddit-profile)
 - **PWA Support** — Installable as a Progressive Web App with offline thumbnail caching via Service Worker
 - **Mobile Friendly** — Responsive minimalist dark theme with bottom navigation and iOS-aware layout
 
@@ -205,7 +205,13 @@ Click **Upload** in the top bar. The destination defaults to the folder you're v
 
 ImgVault can download every photo and video a Reddit user has submitted. Images and galleries are fetched directly at original quality; Reddit-hosted videos and links to other sites (Redgifs, Imgur albums, YouTube, Streamable, …) are handed to yt-dlp, which also merges Reddit's separate audio track. Text posts and links to articles are skipped.
 
-**In the app:** open **Upload → From link**, pick a folder and paste the profile link (`https://www.reddit.com/user/SomeUser`). The button changes to **Download all**. Everything goes into a `SomeUser` folder inside the folder you picked (an existing folder for that user is reused), and each file shows up in the library as soon as it's saved. The job lists files saved and posts checked as it goes; you can close the dialog, or stop the job and continue later. Download the same profile into the same folder again to pick up only new posts.
+**In the app:** open **Upload → From link**, pick a folder and paste the profile link (`https://www.reddit.com/user/SomeUser`). The button changes to **Download all**. Everything goes into a `SomeUser` folder inside the folder you picked (an existing folder for that user is reused, whatever its capitals); untick **Put them in a folder named after the user** to save straight into the folder you picked instead, e.g. one you've set up yourself. Each file shows up in the library as soon as it's saved. The job lists files saved and posts checked as it goes; you can close the dialog, or stop the job and continue later. Download the same profile into the same folder again to pick up only new posts.
+
+**Duplicates** are kept out in three ways:
+
+- **Posts already downloaded** into that folder are skipped. Each folder keeps a hidden `.reddit-archive.txt` listing what it has.
+- **Crossposts and repeat posts** of the same upload or link are downloaded only once, even across different users saved into the same folder.
+- **Files already in your library** are not kept: after each download, the file is compared byte for byte with every library file of the same size (and with the destination folder). A match is deleted at once and counted as a duplicate. This also catches the same picture uploaded again in a new post. Only exact copies count; re-compressed or resized versions still come through, and the **Similar Photos** section of Cleanup finds those.
 
 **From the command line:** `scripts/reddit_download.py` does the same with more options. It's included in the image, so on Unraid you can save straight into the library:
 
@@ -217,6 +223,7 @@ Then run a **Quick Reindex** to see the files (the app does this for you). Outsi
 
 - Accepts `SomeUser`, `u/SomeUser` or a profile link.
 - Files are named `YYYY-MM-DD_Title_postid.ext` (galleries get `_01`, `_02`, …) and dated to the post, so they land on the right day in the timeline.
+- The script writes straight into the `-o` folder and skips duplicates the same way, except that it compares new files with that folder only, not the whole library.
 - Finished posts are recorded in `.reddit-archive.txt` in the output folder, so running it again only downloads new posts. Add `--update` to stop at the first post already downloaded (handy for a scheduled User Script); posts that failed are retried next time.
 - Other options: `--dry-run` (just list the media), `--limit N`, `--no-images`, `--no-videos`, `--sort top --time all` (Reddit only lists about 1000 posts per sort order, so this reaches older ones), `--cookies FILE` for age-restricted videos, `-v` for yt-dlp output. See `--help`.
 - If Reddit answers **403**, it is blocking anonymous access: create a free *script* app at <https://www.reddit.com/prefs/apps> and set its id and secret as the container variables `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` (used by both the app and the script). Add `REDDIT_USERNAME` / `REDDIT_PASSWORD` to see NSFW posts the way your account does.
