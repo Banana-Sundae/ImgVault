@@ -82,12 +82,12 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".wmv", ".f
 ALL_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 
 
-def file_hash(filepath: str, chunk_size: int = 8192) -> str:
-    """Quick hash using file size + first chunk for speed."""
-    stat = os.stat(filepath)
-    h = hashlib.md5(f"{stat.st_size}:{stat.st_mtime}".encode())
+def file_hash(filepath: str, chunk_size: int = 65536) -> str:
+    """Content MD5 hash so exact duplicates match regardless of mtime."""
+    h = hashlib.md5()
     with open(filepath, "rb") as f:
-        h.update(f.read(chunk_size))
+        while chunk := f.read(chunk_size):
+            h.update(chunk)
     return h.hexdigest()
 
 
@@ -277,6 +277,11 @@ def _extract_exif_with_pillow(filepath: str, meta: dict) -> dict:
             exif = img.getexif()
 
         if not exif:
+            dt_str = _extract_date_from_xmp_or_png_text(filepath)
+            if dt_str:
+                parsed = _parse_exif_datetime(str(dt_str))
+                if parsed:
+                    meta["date_taken"] = parsed
             return meta
 
         exif_by_name = {
@@ -542,111 +547,3 @@ def get_video_duration(filepath: str) -> Optional[float]:
         logger.warning(f"Failed to get video duration for {filepath}: {e}")
     return None
 
-
-def scan_directory(photos_dir: str = PHOTOS_DIR, known_hashes: dict = None, geocode_lang: str = "en"):
-    """Scan directory recursively. Yields None for skipped files, dict for new/changed."""
-    if known_hashes is None:
-        known_hashes = {}
-
-    photos_path = Path(photos_dir)
-
-    if not photos_path.exists():
-        logger.warning(f"Photos directory does not exist: {photos_dir}")
-        return
-
-    for filepath in photos_path.rglob("*"):
-        if not filepath.is_file():
-            continue
-
-        ext = filepath.suffix.lower()
-        if ext not in ALL_EXTENSIONS:
-            continue
-
-        rel_path = str(filepath.relative_to(photos_path))
-
-        try:
-            file_stat = filepath.stat()
-        except OSError as e:
-            logger.warning(f"Cannot stat {filepath}: {e}")
-            continue
-
-        fhash = file_hash(str(filepath))
-
-        photo_id = hashlib.md5(rel_path.encode()).hexdigest()[:16]
-        expected_thumb_rel = f"{photo_id[:2]}/{photo_id}.jpg"
-        expected_thumb_path = os.path.join(THUMB_DIR, expected_thumb_rel)
-
-        # Skip only when the file is unchanged and its cached thumbnail still exists
-        if rel_path in known_hashes and known_hashes[rel_path] == fhash and os.path.exists(expected_thumb_path):
-            yield None
-            continue
-
-        folder = str(filepath.parent.relative_to(photos_path))
-        if folder == ".":
-            folder = "Root"
-
-        photo_id = hashlib.md5(rel_path.encode()).hexdigest()[:16]
-        is_video = ext in VIDEO_EXTENSIONS
-
-        meta = {}
-        if not is_video:
-            meta = extract_exif(str(filepath))
-
-        if not meta.get("date_taken"):
-            # Try parsing the filename first (e.g. 20230101_120000_iOS.png)
-            fname_date = date_from_filename(filepath.name)
-            if fname_date:
-                meta["date_taken"] = fname_date
-            else:
-                # Fallback chain: mtime is usually preserved when copying, so
-                # prefer it over birthtime/ctime which reflect when the file
-                # landed on this filesystem.
-                ts = file_stat.st_mtime or getattr(file_stat, "st_birthtime", None) or file_stat.st_ctime
-                meta["date_taken"] = datetime.fromtimestamp(ts).isoformat()
-
-
-        thumb_path = None
-        duration = None
-        phash = None
-        if is_video:
-            thumb_path = generate_video_thumbnail(str(filepath), photo_id)
-            duration = get_video_duration(str(filepath))
-        else:
-            # Single image open for both thumbnail and pHash
-            thumb_path, phash = generate_thumbnail_and_phash(str(filepath), photo_id)
-
-        # Reverse geocode GPS coordinates
-        geo = {"country": None, "city": None, "location_name": None}
-        gps_lat = meta.get("gps_lat")
-        gps_lng = meta.get("gps_lng")
-        if gps_lat is not None and gps_lng is not None:
-            geo = reverse_geocode(gps_lat, gps_lng, lang=geocode_lang)
-
-        location = geo.get("location_name") or meta.get("location")
-
-        yield {
-            "id": photo_id,
-            "filename": filepath.name,
-            "path": rel_path,
-            "folder": folder,
-            "type": "video" if is_video else "image",
-            "width": meta.get("width", 0),
-            "height": meta.get("height", 0),
-            "file_size": file_stat.st_size,
-            "duration": duration,
-            "date_taken": meta.get("date_taken"),
-            "location": location,
-            "camera": meta.get("camera"),
-            "lens": meta.get("lens"),
-            "iso": meta.get("iso"),
-            "aperture": meta.get("aperture"),
-            "shutter_speed": meta.get("shutter_speed"),
-            "gps_lat": gps_lat,
-            "gps_lng": gps_lng,
-            "thumbnail_path": thumb_path,
-            "file_hash": fhash,
-            "phash": phash,
-            "country": geo.get("country"),
-            "city": geo.get("city"),
-            "file_modified_at": datetime.fromtimestamp(file_stat.st_mtime).isoformat(),
-        }

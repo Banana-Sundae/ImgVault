@@ -7,6 +7,7 @@ grid cells. The in-memory cache is populated from DB on first use.
 import os
 import time
 import logging
+import threading
 import urllib.request
 import json
 import sqlite3
@@ -17,6 +18,8 @@ logger = logging.getLogger(__name__)
 DB_PATH = os.environ.get("DB_PATH", "/data/db/snapvault.db")
 
 # Rate limit: max 1 request per second per Nominatim usage policy
+_lock = threading.Lock()
+_rate_lock = threading.Lock()
 _last_request_time = 0.0
 _cache: dict[str, dict] | None = None  # lazy-loaded from DB
 
@@ -24,30 +27,34 @@ _cache: dict[str, dict] | None = None  # lazy-loaded from DB
 def _get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
 def _ensure_table():
     conn = _get_db()
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS geocode_cache (
-            grid_key TEXT PRIMARY KEY,
-            country TEXT,
-            city TEXT,
-            location_name TEXT
-        )
-    """)
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS geocode_cache (
+                grid_key TEXT PRIMARY KEY,
+                country TEXT,
+                city TEXT,
+                location_name TEXT
+            )
+        """)
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _load_cache() -> dict[str, dict]:
     """Load entire geocode cache from DB into memory."""
     _ensure_table()
     conn = _get_db()
-    rows = conn.execute("SELECT grid_key, country, city, location_name FROM geocode_cache").fetchall()
-    conn.close()
+    try:
+        rows = conn.execute("SELECT grid_key, country, city, location_name FROM geocode_cache").fetchall()
+    finally:
+        conn.close()
     return {
         row["grid_key"]: {
             "country": row["country"],
@@ -62,23 +69,26 @@ def _save_to_db(grid_key: str, result: dict):
     """Persist a geocode result to DB."""
     try:
         conn = _get_db()
-        conn.execute(
-            "INSERT OR REPLACE INTO geocode_cache (grid_key, country, city, location_name) VALUES (?, ?, ?, ?)",
-            (grid_key, result.get("country"), result.get("city"), result.get("location_name")),
-        )
-        conn.commit()
-        conn.close()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO geocode_cache (grid_key, country, city, location_name) VALUES (?, ?, ?, ?)",
+                (grid_key, result.get("country"), result.get("city"), result.get("location_name")),
+            )
+            conn.commit()
+        finally:
+            conn.close()
     except Exception as e:
         logger.debug(f"Failed to save geocode cache: {e}")
 
 
 def _rate_limit():
     global _last_request_time
-    now = time.time()
-    elapsed = now - _last_request_time
-    if elapsed < 1.1:
-        time.sleep(1.1 - elapsed)
-    _last_request_time = time.time()
+    with _rate_lock:
+        now = time.time()
+        elapsed = now - _last_request_time
+        if elapsed < 1.1:
+            time.sleep(1.1 - elapsed)
+        _last_request_time = time.time()
 
 
 def reverse_geocode(lat: float, lng: float, lang: str = "en") -> dict:
@@ -88,20 +98,26 @@ def reverse_geocode(lat: float, lng: float, lang: str = "en") -> dict:
     for photos taken in the same area. Results persist across reindexes.
     """
     global _cache
-    if _cache is None:
-        _cache = _load_cache()
-        logger.info(f"Loaded {len(_cache)} cached geocode entries from DB")
-
     # Round to ~1km grid to cache nearby locations together
     # Include language in cache key so changing language re-fetches
     cache_key = f"{lat:.3f},{lng:.3f}:{lang}"
-    if cache_key in _cache:
-        return _cache[cache_key]
+
+    with _lock:
+        if _cache is None:
+            _cache = _load_cache()
+            logger.info(f"Loaded {len(_cache)} cached geocode entries from DB")
+        if cache_key in _cache:
+            return _cache[cache_key]
 
     result = {"country": None, "city": None, "location_name": None}
 
     try:
         _rate_limit()
+        # Re-check cache after waiting on rate limit in case another thread populated it
+        with _lock:
+            if _cache is not None and cache_key in _cache:
+                return _cache[cache_key]
+
         url = (
             f"https://nominatim.openstreetmap.org/reverse?"
             f"lat={lat}&lon={lng}&format=json&addressdetails=1&zoom=16"
@@ -132,8 +148,12 @@ def reverse_geocode(lat: float, lng: float, lang: str = "en") -> dict:
         result["location_name"] = ", ".join(parts) if parts else None
 
     except Exception as e:
+        # Don't cache transient network failures permanently
         logger.debug(f"Reverse geocode failed for {lat},{lng}: {e}")
+        return result
 
-    _cache[cache_key] = result
+    with _lock:
+        if _cache is not None:
+            _cache[cache_key] = result
     _save_to_db(cache_key, result)
     return result

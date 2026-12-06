@@ -7,17 +7,17 @@ DB_PATH = os.environ.get("DB_PATH", "/data/db/snapvault.db")
 
 
 def get_db() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
 def init_db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = get_db()
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS photos (
             id TEXT PRIMARY KEY,
@@ -206,30 +206,42 @@ def remove_missing_photos(existing_paths: set[str]):
     return removed_info
 
 
+_SQL_CHUNK = 900
+
+
+def _folder_condition(folder: str) -> tuple[str, list[str]]:
+    """Match an exact folder or its subfolders without matching sibling prefixes like '2024_backup'."""
+    escaped = folder.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return "(folder = ? OR folder LIKE ? ESCAPE '\\')", [folder, f"{escaped}/%"]
+
+
 def remove_photos_by_paths(paths: list[str]):
     """Remove specific DB entries by path. Returns list of removed (path, id, thumbnail_path)."""
     if not paths:
         return []
 
     unique_paths = list(dict.fromkeys(paths))
-    placeholders = ",".join("?" for _ in unique_paths)
+    removed_info = []
 
     conn = get_db()
-    rows = conn.execute(
-        f"SELECT path, id, thumbnail_path FROM photos WHERE path IN ({placeholders})",
-        unique_paths,
-    ).fetchall()
+    try:
+        for i in range(0, len(unique_paths), _SQL_CHUNK):
+            part = unique_paths[i:i + _SQL_CHUNK]
+            placeholders = ",".join("?" for _ in part)
+            rows = conn.execute(
+                f"SELECT path, id, thumbnail_path FROM photos WHERE path IN ({placeholders})",
+                part,
+            ).fetchall()
+            removed_info.extend(
+                {"path": row["path"], "id": row["id"], "thumbnail_path": row["thumbnail_path"]}
+                for row in rows
+            )
 
-    removed_info = [
-        {"path": row["path"], "id": row["id"], "thumbnail_path": row["thumbnail_path"]}
-        for row in rows
-    ]
-
-    if removed_info:
-        conn.executemany("DELETE FROM photos WHERE path = ?", [(row["path"],) for row in removed_info])
-        conn.commit()
-
-    conn.close()
+        if removed_info:
+            conn.executemany("DELETE FROM photos WHERE path = ?", [(row["path"],) for row in removed_info])
+            conn.commit()
+    finally:
+        conn.close()
     return removed_info
 
 
@@ -276,8 +288,9 @@ def search_photos(
         params.extend([q, q, q, q])
 
     if folder:
-        conditions.append("folder LIKE ?")
-        params.append(f"{folder}%")
+        fcond, fparams = _folder_condition(folder)
+        conditions.append(fcond)
+        params.extend(fparams)
 
     if date_from:
         conditions.append("date_taken >= ?")
@@ -445,8 +458,9 @@ def get_map_photos(
         params.extend([q, q, q, q, q, q])
 
     if folder:
-        conditions.append("folder LIKE ?")
-        params.append(f"{folder}%")
+        fcond, fparams = _folder_condition(folder)
+        conditions.append(fcond)
+        params.extend(fparams)
 
     where = " AND ".join(conditions)
 
@@ -487,8 +501,9 @@ def get_map_clusters(
         params.extend([q, q, q, q, q, q])
 
     if folder:
-        conditions.append("folder LIKE ?")
-        params.append(f"{folder}%")
+        fcond, fparams = _folder_condition(folder)
+        conditions.append(fcond)
+        params.extend(fparams)
 
     if country:
         conditions.append("country = ?")
@@ -512,7 +527,7 @@ def get_map_clusters(
             AVG(gps_lng) as lng,
             COUNT(*) as count,
             MIN(id) as sample_id,
-            MIN(thumbnail_path) as sample_thumb
+            thumbnail_path as sample_thumb
         FROM photos
         WHERE {where}
         GROUP BY cluster_key
@@ -555,24 +570,27 @@ def get_map_cities(country: Optional[str] = None) -> list[dict]:
 def get_duplicate_photos() -> list[dict]:
     """Find duplicate photos by file_hash. Returns all photos grouped by hash."""
     conn = get_db()
-    # Find hashes that appear more than once
-    dup_hashes = conn.execute(
-        "SELECT file_hash FROM photos WHERE file_hash IS NOT NULL GROUP BY file_hash HAVING COUNT(*) > 1"
-    ).fetchall()
+    try:
+        dup_hashes = conn.execute(
+            "SELECT file_hash FROM photos WHERE file_hash IS NOT NULL GROUP BY file_hash HAVING COUNT(*) > 1"
+        ).fetchall()
 
-    if not dup_hashes:
+        if not dup_hashes:
+            return []
+
+        hash_list = [row["file_hash"] for row in dup_hashes]
+        result = []
+        for i in range(0, len(hash_list), _SQL_CHUNK):
+            part = hash_list[i:i + _SQL_CHUNK]
+            placeholders = ",".join("?" for _ in part)
+            rows = conn.execute(
+                f"SELECT * FROM photos WHERE file_hash IN ({placeholders}) ORDER BY file_hash, date_taken DESC",
+                part,
+            ).fetchall()
+            result.extend(dict(r) for r in rows)
+        return result
+    finally:
         conn.close()
-        return []
-
-    hash_list = [row["file_hash"] for row in dup_hashes]
-    placeholders = ",".join("?" for _ in hash_list)
-    rows = conn.execute(
-        f"SELECT * FROM photos WHERE file_hash IN ({placeholders}) ORDER BY file_hash, date_taken DESC",
-        hash_list,
-    ).fetchall()
-
-    conn.close()
-    return [dict(r) for r in rows]
 
 
 def delete_photos_by_ids(photo_ids: list[str]) -> list[dict]:
@@ -583,25 +601,25 @@ def delete_photos_by_ids(photo_ids: list[str]) -> list[dict]:
     unique_ids = list(dict.fromkeys(photo_ids))
 
     conn = get_db()
-    # Look up in chunks: "Select all" can send more IDs than SQLite allows
-    # as bound parameters in a single query.
-    removed_info = []
-    chunk = 900
-    for i in range(0, len(unique_ids), chunk):
-        part = unique_ids[i:i + chunk]
-        placeholders = ",".join("?" for _ in part)
-        rows = conn.execute(
-            f"SELECT * FROM photos WHERE id IN ({placeholders})",
-            part,
-        ).fetchall()
-        removed_info.extend(dict(row) for row in rows)
+    try:
+        # Look up in chunks: "Select all" can send more IDs than SQLite allows
+        # as bound parameters in a single query.
+        removed_info = []
+        for i in range(0, len(unique_ids), _SQL_CHUNK):
+            part = unique_ids[i:i + _SQL_CHUNK]
+            placeholders = ",".join("?" for _ in part)
+            rows = conn.execute(
+                f"SELECT * FROM photos WHERE id IN ({placeholders})",
+                part,
+            ).fetchall()
+            removed_info.extend(dict(row) for row in rows)
 
-    if removed_info:
-        conn.executemany("DELETE FROM photos WHERE id = ?", [(row["id"],) for row in removed_info])
-        conn.commit()
-
-    conn.close()
-    return removed_info
+        if removed_info:
+            conn.executemany("DELETE FROM photos WHERE id = ?", [(row["id"],) for row in removed_info])
+            conn.commit()
+        return removed_info
+    finally:
+        conn.close()
 
 
 # ── Trash operations ──────────────────────────────────────────────
@@ -609,46 +627,58 @@ def delete_photos_by_ids(photo_ids: list[str]) -> list[dict]:
 def add_to_trash(entry: dict):
     """Insert a record into the trash table."""
     conn = get_db()
-    conn.execute("""
-        INSERT OR REPLACE INTO trash (id, filename, original_path, trash_path, folder, type,
-            width, height, file_size, duration, date_taken, location, camera, lens, iso, aperture,
-            shutter_speed, gps_lat, gps_lng, thumbnail_path, file_hash, file_modified_at)
-        VALUES (:id, :filename, :original_path, :trash_path, :folder, :type,
-            :width, :height, :file_size, :duration, :date_taken, :location, :camera, :lens, :iso, :aperture,
-            :shutter_speed, :gps_lat, :gps_lng, :thumbnail_path, :file_hash, :file_modified_at)
-    """, entry)
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute("""
+            INSERT OR REPLACE INTO trash (id, filename, original_path, trash_path, folder, type,
+                width, height, file_size, duration, date_taken, location, camera, lens, iso, aperture,
+                shutter_speed, gps_lat, gps_lng, thumbnail_path, file_hash, file_modified_at)
+            VALUES (:id, :filename, :original_path, :trash_path, :folder, :type,
+                :width, :height, :file_size, :duration, :date_taken, :location, :camera, :lens, :iso, :aperture,
+                :shutter_speed, :gps_lat, :gps_lng, :thumbnail_path, :file_hash, :file_modified_at)
+        """, entry)
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def get_trash_items() -> list[dict]:
     """Get all items in the trash, ordered by deletion date."""
     conn = get_db()
-    rows = conn.execute("SELECT * FROM trash ORDER BY deleted_at DESC").fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    try:
+        rows = conn.execute("SELECT * FROM trash ORDER BY deleted_at DESC").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
 
 
 def get_trash_item_by_id(item_id: str) -> Optional[dict]:
     conn = get_db()
-    row = conn.execute("SELECT * FROM trash WHERE id = ?", (item_id,)).fetchone()
-    conn.close()
-    return dict(row) if row else None
+    try:
+        row = conn.execute("SELECT * FROM trash WHERE id = ?", (item_id,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
 
 
 def remove_from_trash(item_ids: list[str]) -> list[dict]:
     """Remove items from trash table. Returns the removed entries."""
     if not item_ids:
         return []
-    placeholders = ",".join("?" for _ in item_ids)
+    unique_ids = list(dict.fromkeys(item_ids))
     conn = get_db()
-    rows = conn.execute(f"SELECT * FROM trash WHERE id IN ({placeholders})", item_ids).fetchall()
-    removed = [dict(r) for r in rows]
-    if removed:
-        conn.executemany("DELETE FROM trash WHERE id = ?", [(r["id"],) for r in removed])
-        conn.commit()
-    conn.close()
-    return removed
+    try:
+        removed = []
+        for i in range(0, len(unique_ids), _SQL_CHUNK):
+            part = unique_ids[i:i + _SQL_CHUNK]
+            placeholders = ",".join("?" for _ in part)
+            rows = conn.execute(f"SELECT * FROM trash WHERE id IN ({placeholders})", part).fetchall()
+            removed.extend(dict(r) for r in rows)
+        if removed:
+            conn.executemany("DELETE FROM trash WHERE id = ?", [(r["id"],) for r in removed])
+            conn.commit()
+        return removed
+    finally:
+        conn.close()
 
 
 def purge_expired_trash(days: int = 30) -> list[dict]:
@@ -708,19 +738,23 @@ def get_cleanup_data() -> dict:
         for folder_photos in folder_map.values():
             if len(folder_photos) < 2:
                 continue
+            parsed = []
+            for p in folder_photos:
+                try:
+                    parsed.append((p, int(p["phash"], 16)))
+                except (TypeError, ValueError):
+                    continue
             used = set()
-            for i, photo in enumerate(folder_photos):
+            for i, (photo, ph_i) in enumerate(parsed):
                 if i in used:
                     continue
                 group = [photo]
-                ph_i = int(photo["phash"], 16)
-                for j in range(i + 1, len(folder_photos)):
+                for j in range(i + 1, len(parsed)):
                     if j in used:
                         continue
-                    ph_j = int(folder_photos[j]["phash"], 16)
-                    hamming = bin(ph_i ^ ph_j).count("1")
-                    if hamming <= 8:
-                        group.append(folder_photos[j])
+                    other, ph_j = parsed[j]
+                    if (ph_i ^ ph_j).bit_count() <= 8:
+                        group.append(other)
                         used.add(j)
                 if len(group) >= 2:
                     similar_groups.append(group)
@@ -743,18 +777,17 @@ def get_cleanup_data() -> dict:
     duplicate_groups = []
     if dup_hashes:
         hash_list = [row["file_hash"] for row in dup_hashes]
-        placeholders = ",".join("?" for _ in hash_list)
-        dup_rows = conn.execute(
-            f"SELECT * FROM photos WHERE file_hash IN ({placeholders}) ORDER BY file_hash, date_taken DESC",
-            hash_list,
-        ).fetchall()
-        # Group by hash
         groups_map: dict[str, list] = {}
-        for r in dup_rows:
-            h = r["file_hash"]
-            if h not in groups_map:
-                groups_map[h] = []
-            groups_map[h].append(dict(r))
+        for i in range(0, len(hash_list), _SQL_CHUNK):
+            part = hash_list[i:i + _SQL_CHUNK]
+            placeholders = ",".join("?" for _ in part)
+            dup_rows = conn.execute(
+                f"SELECT * FROM photos WHERE file_hash IN ({placeholders}) ORDER BY file_hash, date_taken DESC",
+                part,
+            ).fetchall()
+            for r in dup_rows:
+                h = r["file_hash"]
+                groups_map.setdefault(h, []).append(dict(r))
         duplicate_groups = [photos for photos in groups_map.values() if len(photos) >= 2]
 
     conn.close()
@@ -772,84 +805,107 @@ def get_cleanup_data() -> dict:
 
 def create_album(album_id: str, name: str, description: str = "") -> dict:
     conn = get_db()
-    conn.execute(
-        "INSERT INTO albums (id, name, description) VALUES (?, ?, ?)",
-        (album_id, name, description),
-    )
-    conn.commit()
-    row = conn.execute("SELECT * FROM albums WHERE id = ?", (album_id,)).fetchone()
-    conn.close()
-    return dict(row)
+    try:
+        conn.execute(
+            "INSERT INTO albums (id, name, description) VALUES (?, ?, ?)",
+            (album_id, name, description),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM albums WHERE id = ?", (album_id,)).fetchone()
+        return dict(row)
+    finally:
+        conn.close()
 
 
 def get_albums() -> list[dict]:
     conn = get_db()
-    rows = conn.execute("""
-        SELECT a.*, COUNT(ap.photo_id) as photo_count,
-               (SELECT p.thumbnail_path FROM album_photos ap2
-                JOIN photos p ON p.id = ap2.photo_id
-                WHERE ap2.album_id = a.id
-                ORDER BY ap2.added_at DESC LIMIT 1) as cover_thumb
-        FROM albums a
-        LEFT JOIN album_photos ap ON ap.album_id = a.id
-        GROUP BY a.id
-        ORDER BY a.updated_at DESC
-    """).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    try:
+        rows = conn.execute("""
+            SELECT a.*, COUNT(ap.photo_id) as photo_count,
+                   cp.thumbnail_path as explicit_cover_thumb,
+                   (SELECT p.thumbnail_path FROM album_photos ap2
+                    JOIN photos p ON p.id = ap2.photo_id
+                    WHERE ap2.album_id = a.id
+                    ORDER BY ap2.added_at DESC LIMIT 1) as cover_thumb
+            FROM albums a
+            LEFT JOIN photos cp ON cp.id = a.cover_photo_id
+            LEFT JOIN album_photos ap ON ap.album_id = a.id
+            GROUP BY a.id
+            ORDER BY a.updated_at DESC
+        """).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
 
 
 def get_album_by_id(album_id: str) -> Optional[dict]:
     conn = get_db()
-    row = conn.execute("SELECT * FROM albums WHERE id = ?", (album_id,)).fetchone()
-    conn.close()
-    return dict(row) if row else None
+    try:
+        row = conn.execute("SELECT * FROM albums WHERE id = ?", (album_id,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
 
 
 def update_album(album_id: str, name: str, description: str = "", cover_photo_id: str = None):
     conn = get_db()
-    if cover_photo_id is not None:
-        conn.execute(
-            "UPDATE albums SET name = ?, description = ?, cover_photo_id = ?, updated_at = datetime('now') WHERE id = ?",
-            (name, description, cover_photo_id, album_id),
-        )
-    else:
-        conn.execute(
-            "UPDATE albums SET name = ?, description = ?, updated_at = datetime('now') WHERE id = ?",
-            (name, description, album_id),
-        )
-    conn.commit()
-    conn.close()
+    try:
+        if cover_photo_id is not None:
+            conn.execute(
+                "UPDATE albums SET name = ?, description = ?, cover_photo_id = ?, updated_at = datetime('now') WHERE id = ?",
+                (name, description, cover_photo_id, album_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE albums SET name = ?, description = ?, updated_at = datetime('now') WHERE id = ?",
+                (name, description, album_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def delete_album(album_id: str):
     conn = get_db()
-    conn.execute("DELETE FROM albums WHERE id = ?", (album_id,))
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute("DELETE FROM albums WHERE id = ?", (album_id,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def add_photos_to_album(album_id: str, photo_ids: list[str]):
+    if not photo_ids:
+        return
     conn = get_db()
-    conn.executemany(
-        "INSERT OR IGNORE INTO album_photos (album_id, photo_id) VALUES (?, ?)",
-        [(album_id, pid) for pid in photo_ids],
-    )
-    conn.execute("UPDATE albums SET updated_at = datetime('now') WHERE id = ?", (album_id,))
-    conn.commit()
-    conn.close()
+    try:
+        conn.executemany(
+            "INSERT OR IGNORE INTO album_photos (album_id, photo_id) VALUES (?, ?)",
+            [(album_id, pid) for pid in photo_ids],
+        )
+        conn.execute("UPDATE albums SET updated_at = datetime('now') WHERE id = ?", (album_id,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def remove_photos_from_album(album_id: str, photo_ids: list[str]):
+    if not photo_ids:
+        return
+    unique_ids = list(dict.fromkeys(photo_ids))
     conn = get_db()
-    placeholders = ",".join("?" for _ in photo_ids)
-    conn.execute(
-        f"DELETE FROM album_photos WHERE album_id = ? AND photo_id IN ({placeholders})",
-        [album_id] + photo_ids,
-    )
-    conn.execute("UPDATE albums SET updated_at = datetime('now') WHERE id = ?", (album_id,))
-    conn.commit()
-    conn.close()
+    try:
+        for i in range(0, len(unique_ids), _SQL_CHUNK):
+            part = unique_ids[i:i + _SQL_CHUNK]
+            placeholders = ",".join("?" for _ in part)
+            conn.execute(
+                f"DELETE FROM album_photos WHERE album_id = ? AND photo_id IN ({placeholders})",
+                [album_id] + part,
+            )
+        conn.execute("UPDATE albums SET updated_at = datetime('now') WHERE id = ?", (album_id,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def get_album_photos(album_id: str, limit: int = 500, offset: int = 0) -> tuple[list[dict], int]:
