@@ -13,6 +13,10 @@ export default {
       },
     },
     extend: {
+      screens: {
+        // Devices with a mouse or trackpad (not touch-first), for UI that swipes replace on touch
+        "pointer-fine": { raw: "(hover: hover) and (pointer: fine)" },
+      },
       fontFamily: {
         sans: ['"DM Sans"', 'system-ui', 'sans-serif'],
         mono: ['"JetBrains Mono"', 'monospace'],

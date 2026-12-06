@@ -24,7 +24,8 @@ A self-hosted photo and video management application designed for **Unraid** and
 - **Folder Browsing** — Navigate your library by folder structure
 - **Timeline Slider** — Filter photos by date range
 - **Search** — Full-text search across filenames, locations, cameras, and folders
-- **Photo Viewer** — Pinch-to-zoom on mobile, scroll-wheel and double-click zoom on desktop, persistent thumbnail strip, swipe navigation
+- **Photo Viewer** — Pinch-to-zoom on mobile, scroll-wheel and double-click zoom on desktop, persistent thumbnail strip, swipe navigation, videos loop
+- **Fullscreen** — The whole viewer goes fullscreen (button, `F` key, or double-click a video), so you can keep browsing: swipe left/right on touch screens, or use the on-screen arrows / arrow keys with a mouse. Controls fade out when idle; swipe down or `Esc` leaves fullscreen
 - **Settings Hub** — Centralized view for theme, language, reindexing, stats, cleanup and trash
 - **Trash / Recycle Bin** — Soft-delete with auto-purge after 30 days
 - **Upload** — Add photos and videos from any device straight into your library folders (drag & drop, any file size, streamed to disk), pick the destination folder or create a new one; files are indexed immediately
