@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import { Smartphone, Film, HardDrive, Images, Copy, Trash2, CheckSquare, Square, Loader2, Sparkles, ChevronDown, ChevronRight, EyeOff, Eye } from 'lucide-react';
+import { Smartphone, Film, HardDrive, Images, Copy, Trash2, CheckSquare, Square, Loader2, Sparkles, ChevronDown, ChevronRight, EyeOff, Eye, Play } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { fetchCleanup, deletePhotos } from '@/lib/api-client';
 import type { Photo } from '@/lib/mock-data';
@@ -10,6 +10,7 @@ interface CleanupData {
   shortVideos: Photo[];
   largeVideos: Photo[];
   similarGroups: Photo[][];
+  similarVideoGroups: Photo[][];
   duplicateGroups: Photo[][];
   summary: {
     screenshotCount: number;
@@ -20,6 +21,9 @@ interface CleanupData {
     largeVideoSize: number;
     similarGroupCount: number;
     similarPhotoCount: number;
+    similarVideoGroupCount: number;
+    similarVideoCount: number;
+    similarVideoSize: number;
     duplicateGroupCount: number;
     duplicatePhotoCount: number;
     duplicateSize: number;
@@ -35,6 +39,25 @@ function formatSize(bytes: number) {
 function formatDuration(seconds: number) {
   if (seconds < 60) return `${seconds.toFixed(1)}s`;
   return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
+}
+
+function MediaThumb({ photo }: { photo: Photo }) {
+  const src = photo.thumbnailUrl || (photo.type === 'image' ? photo.fullUrl : null);
+  return (
+    <div className="relative w-full h-full bg-muted flex items-center justify-center">
+      {src ? (
+        <img src={src} alt={photo.filename} className="w-full h-full object-cover" loading="lazy" draggable={false} />
+      ) : (
+        <Film className="h-6 w-6 text-muted-foreground" />
+      )}
+      {photo.type === 'video' && (
+        <div className="absolute bottom-1 right-1 z-10 inline-flex items-center gap-0.5 rounded bg-black/70 px-1 py-0.5 text-[9px] font-medium text-white tabular-nums">
+          <Play className="h-2.5 w-2.5 fill-current" />
+          {photo.duration != null ? formatDuration(photo.duration) : 'Video'}
+        </div>
+      )}
+    </div>
+  );
 }
 
 interface CategorySectionProps {
@@ -118,15 +141,9 @@ function CategorySection({ title, icon, count, size, photos, selected, onToggleS
                     {isSelected ? <CheckSquare className="h-3 w-3" /> : <Square className="h-3 w-3" />}
                   </button>
                   <div className="aspect-square" onClick={() => onView(photo)}>
-                    <img
-                      src={photo.thumbnailUrl || photo.fullUrl}
-                      alt={photo.filename}
-                      className="w-full h-full object-cover"
-                      loading="lazy"
-                      draggable={false}
-                    />
+                    <MediaThumb photo={photo} />
                   </div>
-                  <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/70 to-transparent p-1">
+                  <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/70 to-transparent p-1 pointer-events-none">
                     <p className="text-[9px] text-white/90 truncate">{photo.filename}</p>
                     <p className="text-[8px] text-white/60">{formatSize(photo.fileSize)}</p>
                   </div>
@@ -141,13 +158,17 @@ function CategorySection({ title, icon, count, size, photos, selected, onToggleS
 }
 
 interface SimilarGroupsSectionProps {
+  title?: string;
+  badge?: string;
+  icon?: React.ReactNode;
+  itemLabel?: string;
+  showFileMeta?: boolean;
   groups: Photo[][];
   selected: Set<string>;
   onToggleSelect: (id: string) => void;
   onAutoSelect: (visibleGroups: Photo[][]) => void;
   onClearAll: (visibleGroups: Photo[][]) => void;
   onView: (photo: Photo) => void;
-  summary: { similarGroupCount: number; similarPhotoCount: number };
   ignoredGroups: Set<string>;
   onIgnoreGroup: (key: string, group: Photo[]) => void;
   onResetIgnored: () => void;
@@ -157,7 +178,22 @@ function getGroupKey(group: Photo[]): string {
   return group.map(p => p.id).sort().join(',');
 }
 
-function SimilarGroupsSection({ groups, selected, onToggleSelect, onAutoSelect, onClearAll, onView, summary, ignoredGroups, onIgnoreGroup, onResetIgnored }: SimilarGroupsSectionProps) {
+function SimilarGroupsSection({
+  title = 'Similar Photos',
+  badge = 'AI',
+  icon,
+  itemLabel = 'photos',
+  showFileMeta = false,
+  groups,
+  selected,
+  onToggleSelect,
+  onAutoSelect,
+  onClearAll,
+  onView,
+  ignoredGroups,
+  onIgnoreGroup,
+  onResetIgnored,
+}: SimilarGroupsSectionProps) {
   const [expanded, setExpanded] = useState(false);
   const [minGroupSize, setMinGroupSize] = useState(2);
   const visibleGroups = useMemo(() => groups.filter(g => !ignoredGroups.has(getGroupKey(g)) && g.length >= minGroupSize), [groups, ignoredGroups, minGroupSize]);
@@ -173,15 +209,15 @@ function SimilarGroupsSection({ groups, selected, onToggleSelect, onAutoSelect, 
         className="w-full flex items-center gap-3 p-3 hover:bg-secondary/50 transition-colors"
       >
         <div className="w-9 h-9 rounded-lg bg-primary/10 flex items-center justify-center shrink-0">
-          <Images className="h-5 w-5 text-primary" />
+          {icon ?? <Images className="h-5 w-5 text-primary" />}
         </div>
         <div className="flex-1 text-left min-w-0">
           <div className="flex items-center gap-2">
-            <span className="text-sm font-medium text-foreground">Similar Photos</span>
-            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-primary/10 text-primary">AI</span>
+            <span className="text-sm font-medium text-foreground">{title}</span>
+            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-primary/10 text-primary">{badge}</span>
           </div>
           <p className="text-xs text-muted-foreground">
-            {visibleGroups.length} group{visibleGroups.length !== 1 ? 's' : ''} · {visibleGroups.flat().length} photos · {formatSize(totalSize)}
+            {visibleGroups.length} group{visibleGroups.length !== 1 ? 's' : ''} · {visibleGroups.flat().length} {itemLabel} · {formatSize(totalSize)}
             {ignoredGroups.size > 0 && ` · ${ignoredGroups.size} ignored`}
           </p>
         </div>
@@ -238,7 +274,9 @@ function SimilarGroupsSection({ groups, selected, onToggleSelect, onAutoSelect, 
                   <div key={groupKey} className="rounded-md border border-border/60 p-2">
                     <div className="flex items-center justify-between mb-1.5">
                       <p className="text-[10px] text-muted-foreground">
-                        {group.length} photos taken within seconds · {group[0]?.createdAt?.slice(0, 10)}
+                        {showFileMeta
+                          ? `${group.length} visually matching videos · up to ${formatSize(group.slice(1).reduce((s, p) => s + p.fileSize, 0))} reclaimable`
+                          : `${group.length} photos taken within seconds · ${group[0]?.createdAt?.slice(0, 10)}`}
                       </p>
                       <button
                         onClick={() => onIgnoreGroup(groupKey, group)}
@@ -256,7 +294,8 @@ function SimilarGroupsSection({ groups, selected, onToggleSelect, onAutoSelect, 
                           <div
                             key={photo.id}
                             className={cn(
-                              'relative rounded-md overflow-hidden border-2 transition-all cursor-pointer group shrink-0 w-20 sm:w-24',
+                              'relative rounded-md overflow-hidden border-2 transition-all cursor-pointer group shrink-0',
+                              showFileMeta ? 'w-28 sm:w-32' : 'w-20 sm:w-24',
                               isSelected ? 'border-destructive ring-1 ring-destructive/30' : isKeep ? 'border-primary/40' : 'border-transparent hover:border-muted-foreground/30'
                             )}
                           >
@@ -273,8 +312,14 @@ function SimilarGroupsSection({ groups, selected, onToggleSelect, onAutoSelect, 
                               <span className="absolute top-1 right-1 z-10 bg-primary text-primary-foreground text-[8px] font-semibold px-1 py-0.5 rounded">KEEP</span>
                             )}
                             <div className="aspect-square" onClick={() => onView(photo)}>
-                              <img src={photo.thumbnailUrl || photo.fullUrl} alt={photo.filename} className="w-full h-full object-cover" loading="lazy" draggable={false} />
+                              <MediaThumb photo={photo} />
                             </div>
+                            {showFileMeta && (
+                              <div className="p-1 bg-card">
+                                <p className="text-[9px] text-foreground truncate">{photo.filename}</p>
+                                <p className="text-[8px] text-muted-foreground truncate">{formatSize(photo.fileSize)} · {photo.folder}</p>
+                              </div>
+                            )}
                           </div>
                         );
                       })}
@@ -328,6 +373,38 @@ export default function CleanupView({ onSelect }: { onSelect: (photo: Photo) => 
 
   const resetIgnored = () => {
     setIgnoredGroups(new Set());
+  };
+
+  const IGNORED_VIDEOS_KEY = 'imgvault-ignored-similar-videos';
+  const [ignoredVideoGroups, setIgnoredVideoGroups] = useState<Set<string>>(() => {
+    try {
+      const stored = localStorage.getItem(IGNORED_VIDEOS_KEY);
+      return stored ? new Set(JSON.parse(stored)) : new Set();
+    } catch { return new Set(); }
+  });
+
+  useEffect(() => {
+    try {
+      if (ignoredVideoGroups.size === 0) localStorage.removeItem(IGNORED_VIDEOS_KEY);
+      else localStorage.setItem(IGNORED_VIDEOS_KEY, JSON.stringify([...ignoredVideoGroups]));
+    } catch { /* storage quota or private mode */ }
+  }, [ignoredVideoGroups]);
+
+  const ignoreVideoGroup = (key: string, group: Photo[]) => {
+    setIgnoredVideoGroups(prev => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+    setSelected(prev => {
+      const next = new Set(prev);
+      group.forEach(p => next.delete(p.id));
+      return next;
+    });
+  };
+
+  const resetIgnoredVideos = () => {
+    setIgnoredVideoGroups(new Set());
   };
 
   const load = useCallback(async () => {
@@ -429,6 +506,11 @@ export default function CleanupView({ onSelect }: { onSelect: (photo: Photo) => 
     }
   };
 
+  const selectedDupCount = useMemo(
+    () => (data ? data.duplicateGroups.flat().filter(p => selected.has(p.id)).length : 0),
+    [data, selected],
+  );
+
   if (loading) {
     return (
       <div className="flex items-center justify-center h-full">
@@ -449,8 +531,13 @@ export default function CleanupView({ onSelect }: { onSelect: (photo: Photo) => 
   }
 
   const { summary } = data;
-  const totalSavings = summary.screenshotSize + summary.shortVideoSize + summary.largeVideoSize + summary.duplicateSize;
-  const totalItems = summary.screenshotCount + summary.shortVideoCount + summary.largeVideoCount + summary.similarPhotoCount + summary.duplicatePhotoCount;
+  const similarVideoGroups = data.similarVideoGroups ?? [];
+  const similarVideoSize = summary.similarVideoSize ?? 0;
+  const similarVideoCount = summary.similarVideoCount ?? 0;
+  const similarVideoGroupCount = summary.similarVideoGroupCount ?? 0;
+
+  const totalSavings = summary.screenshotSize + summary.shortVideoSize + summary.largeVideoSize + similarVideoSize + summary.duplicateSize;
+  const totalItems = summary.screenshotCount + summary.shortVideoCount + summary.largeVideoCount + summary.similarPhotoCount + similarVideoCount + summary.duplicatePhotoCount;
 
   return (
     <div className="h-full flex flex-col">
@@ -522,16 +609,35 @@ export default function CleanupView({ onSelect }: { onSelect: (photo: Photo) => 
         />
 
         <SimilarGroupsSection
+          title="Similar Photos"
+          badge="AI"
+          itemLabel="photos"
           groups={data.similarGroups}
           selected={selected}
           onToggleSelect={toggleSelect}
           onAutoSelect={autoSelectSimilar}
           onClearAll={clearSimilar}
           onView={onSelect}
-          summary={summary}
           ignoredGroups={ignoredGroups}
           onIgnoreGroup={ignoreGroup}
           onResetIgnored={resetIgnored}
+        />
+
+        <SimilarGroupsSection
+          title="Similar Videos"
+          badge="All folders"
+          icon={<Film className="h-5 w-5 text-primary" />}
+          itemLabel="videos"
+          showFileMeta
+          groups={similarVideoGroups}
+          selected={selected}
+          onToggleSelect={toggleSelect}
+          onAutoSelect={autoSelectSimilar}
+          onClearAll={clearSimilar}
+          onView={onSelect}
+          ignoredGroups={ignoredVideoGroups}
+          onIgnoreGroup={ignoreVideoGroup}
+          onResetIgnored={resetIgnoredVideos}
         />
 
         {/* Exact Duplicates */}
@@ -553,9 +659,9 @@ export default function CleanupView({ onSelect }: { onSelect: (photo: Photo) => 
                   {summary.duplicateGroupCount} group{summary.duplicateGroupCount !== 1 ? 's' : ''} · {summary.duplicatePhotoCount} files · {formatSize(summary.duplicateSize)} wasted
                 </p>
               </div>
-              {data.duplicateGroups.flat().filter(p => selected.has(p.id)).length > 0 && (
+              {selectedDupCount > 0 && (
                 <span className="text-xs font-medium text-destructive">
-                  {data.duplicateGroups.flat().filter(p => selected.has(p.id)).length} selected
+                  {selectedDupCount} selected
                 </span>
               )}
               {dupExpanded ? <ChevronDown className="h-4 w-4 text-muted-foreground" /> : <ChevronRight className="h-4 w-4 text-muted-foreground" />}
@@ -570,7 +676,7 @@ export default function CleanupView({ onSelect }: { onSelect: (photo: Photo) => 
                   >
                     <CheckSquare className="h-3 w-3" /> Auto-select duplicates
                   </button>
-                  {data.duplicateGroups.flat().filter(p => selected.has(p.id)).length > 0 && (
+                  {selectedDupCount > 0 && (
                     <button
                       onClick={clearDuplicates}
                       className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
@@ -580,8 +686,8 @@ export default function CleanupView({ onSelect }: { onSelect: (photo: Photo) => 
                   )}
                 </div>
                 <div className="space-y-3 p-2">
-                  {data.duplicateGroups.map((group, gi) => (
-                    <div key={gi} className="rounded-md border border-border/60 p-2">
+                  {data.duplicateGroups.map((group) => (
+                    <div key={getGroupKey(group)} className="rounded-md border border-border/60 p-2">
                       <p className="text-[10px] text-muted-foreground mb-1.5">
                         {group.length} copies · {formatSize(group[0]?.fileSize || 0)} each
                       </p>
@@ -610,7 +716,7 @@ export default function CleanupView({ onSelect }: { onSelect: (photo: Photo) => 
                                 <span className="absolute top-1 right-1 z-10 bg-primary text-primary-foreground text-[8px] font-semibold px-1 py-0.5 rounded">KEEP</span>
                               )}
                               <div className="aspect-square" onClick={() => onSelect(photo)}>
-                                <img src={photo.thumbnailUrl || photo.fullUrl} alt={photo.filename} className="w-full h-full object-cover" loading="lazy" draggable={false} />
+                                <MediaThumb photo={photo} />
                               </div>
                               <div className="p-1 bg-card">
                                 <p className="text-[9px] text-foreground truncate">{photo.filename}</p>
@@ -628,7 +734,7 @@ export default function CleanupView({ onSelect }: { onSelect: (photo: Photo) => 
           </div>
         )}
 
-        {summary.screenshotCount === 0 && summary.shortVideoCount === 0 && summary.largeVideoCount === 0 && summary.similarGroupCount === 0 && summary.duplicateGroupCount === 0 && (
+        {summary.screenshotCount === 0 && summary.shortVideoCount === 0 && summary.largeVideoCount === 0 && summary.similarGroupCount === 0 && similarVideoGroupCount === 0 && summary.duplicateGroupCount === 0 && (
           <div className="flex items-center justify-center h-40">
             <div className="text-center">
               <Sparkles className="h-8 w-8 text-muted-foreground/40 mx-auto mb-2" />

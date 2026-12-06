@@ -87,7 +87,7 @@ def _process_single_file(args):
     # Re-use scan logic but for a single file
     from indexer import (
         file_hash, extract_exif, generate_thumbnail_and_phash,
-        generate_video_thumbnail, get_video_duration, reverse_geocode,
+        generate_video_thumbnail, get_video_duration, compute_video_phash, reverse_geocode,
         date_from_filename,
         IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, THUMB_DIR,
     )
@@ -110,11 +110,16 @@ def _process_single_file(args):
 
     photo_id = _hashlib.md5(rel_path.encode()).hexdigest()[:16]
 
-    # Check for existing thumbnail (webp or jpg)
+    # Check for existing thumbnail (webp or jpg) and existing phash
     import os as _os
     expected_webp = _os.path.join(THUMB_DIR, photo_id[:2], f"{photo_id}.webp")
     expected_jpg = _os.path.join(THUMB_DIR, photo_id[:2], f"{photo_id}.jpg")
-    if rel_path in known_hashes and known_hashes[rel_path] == fhash and (
+    known_entry = known_hashes.get(rel_path)
+    if isinstance(known_entry, tuple):
+        known_fhash, known_phash = known_entry
+    else:
+        known_fhash, known_phash = known_entry, True
+    if known_fhash == fhash and known_phash and (
         _os.path.exists(expected_webp) or _os.path.exists(expected_jpg)
     ):
         return None  # Skip unchanged
@@ -146,6 +151,7 @@ def _process_single_file(args):
     if is_video:
         thumb_path = generate_video_thumbnail(str(filepath), photo_id)
         duration = get_video_duration(str(filepath))
+        phash = compute_video_phash(str(filepath), duration=duration, thumb_rel_path=thumb_path)
     else:
         thumb_path, phash = generate_thumbnail_and_phash(str(filepath), photo_id)
 
@@ -966,6 +972,9 @@ def delete_photos_endpoint(req: DeletePhotosRequest):
             "gps_lng": entry.get("gps_lng"),
             "thumbnail_path": entry.get("thumbnail_path"),
             "file_hash": entry.get("file_hash"),
+            "phash": entry.get("phash"),
+            "country": entry.get("country"),
+            "city": entry.get("city"),
             "file_modified_at": entry.get("file_modified_at"),
         })
 
@@ -1137,6 +1146,10 @@ def cleanup_suggestions():
             [_format_photo(p) for p in group]
             for group in data["similarGroups"]
         ],
+        "similarVideoGroups": [
+            [_format_photo(p) for p in group]
+            for group in data["similarVideoGroups"]
+        ],
         "duplicateGroups": [
             [_format_photo(p) for p in group]
             for group in data["duplicateGroups"]
@@ -1153,6 +1166,12 @@ def cleanup_suggestions():
         "largeVideoSize": sum(p["fileSize"] for p in result["largeVideos"]),
         "similarGroupCount": len(result["similarGroups"]),
         "similarPhotoCount": sum(len(g) for g in result["similarGroups"]),
+        "similarVideoGroupCount": len(result["similarVideoGroups"]),
+        "similarVideoCount": sum(len(g) for g in result["similarVideoGroups"]),
+        "similarVideoSize": sum(
+            sum(p["fileSize"] for p in g[1:])  # wasted size (all but largest)
+            for g in result["similarVideoGroups"]
+        ),
         "duplicateGroupCount": len(result["duplicateGroups"]),
         "duplicatePhotoCount": sum(len(g) for g in result["duplicateGroups"]),
         "duplicateSize": sum(
