@@ -547,3 +547,50 @@ def get_video_duration(filepath: str) -> Optional[float]:
         logger.warning(f"Failed to get video duration for {filepath}: {e}")
     return None
 
+
+def compute_video_phash(
+    filepath: str,
+    duration: Optional[float] = None,
+    thumb_rel_path: Optional[str] = None,
+) -> Optional[str]:
+    """Compute a multi-frame perceptual hash ('h1:h2:h3') for a video across 3 evenly
+    spaced timestamps (15%, 50%, 85%), falling back to the video's thumbnail if needed."""
+    import io
+
+    dur = duration if duration is not None else get_video_duration(filepath)
+    if dur and dur >= 1.5:
+        offsets = [round(dur * 0.15, 2), round(dur * 0.50, 2), round(dur * 0.85, 2)]
+    else:
+        offsets = [0.0]
+
+    hashes: list[str] = []
+    for ts in offsets:
+        try:
+            cmd = ["ffmpeg", "-v", "error"]
+            if ts > 0:
+                cmd += ["-ss", f"{ts:.2f}"]
+            cmd += [
+                "-i", filepath,
+                "-frames:v", "1",
+                "-vf", "scale=160:-1",
+                "-f", "image2pipe",
+                "-vcodec", "png",
+                "-",
+            ]
+            res = subprocess.run(cmd, capture_output=True, timeout=20)
+            if res.returncode == 0 and res.stdout:
+                with Image.open(io.BytesIO(res.stdout)) as img:
+                    hashes.append(str(imagehash.phash(img)))
+        except Exception as e:
+            logger.debug(f"Video frame pHash at {ts}s failed for {filepath}: {e}")
+
+    if not hashes and thumb_rel_path:
+        thumb_abs = os.path.join(THUMB_DIR, thumb_rel_path)
+        if os.path.exists(thumb_abs):
+            h = compute_phash(thumb_abs)
+            if h:
+                hashes.append(h)
+
+    return ":".join(hashes) if hashes else None
+
+

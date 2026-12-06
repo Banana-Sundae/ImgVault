@@ -87,10 +87,11 @@ def init_db():
             conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {col_type}")
         except Exception:
             pass
-    try:
-        conn.execute("ALTER TABLE trash ADD COLUMN duration REAL")
-    except Exception:
-        pass
+    for col, col_type in [("duration", "REAL"), ("phash", "TEXT"), ("country", "TEXT"), ("city", "TEXT")]:
+        try:
+            conn.execute(f"ALTER TABLE trash ADD COLUMN {col} {col_type}")
+        except Exception:
+            pass
     conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_phash ON photos(phash)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_country ON photos(country)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_city ON photos(city)")
@@ -373,12 +374,14 @@ def get_photo_by_id(photo_id: str) -> Optional[dict]:
     return dict(row) if row else None
 
 
-def get_indexed_hashes() -> dict[str, str]:
-    """Return a dict of {path: file_hash} for all indexed photos."""
+def get_indexed_hashes() -> dict[str, tuple[Optional[str], Optional[str]]]:
+    """Return a dict of {path: (file_hash, phash)} for all indexed files."""
     conn = get_db()
-    rows = conn.execute("SELECT path, file_hash FROM photos").fetchall()
-    conn.close()
-    return {row["path"]: row["file_hash"] for row in rows}
+    try:
+        rows = conn.execute("SELECT path, file_hash, phash FROM photos").fetchall()
+        return {row["path"]: (row["file_hash"], row["phash"]) for row in rows}
+    finally:
+        conn.close()
 
 
 def get_paths_by_size(size: int) -> list[str]:
@@ -631,11 +634,16 @@ def add_to_trash(entry: dict):
         conn.execute("""
             INSERT OR REPLACE INTO trash (id, filename, original_path, trash_path, folder, type,
                 width, height, file_size, duration, date_taken, location, camera, lens, iso, aperture,
-                shutter_speed, gps_lat, gps_lng, thumbnail_path, file_hash, file_modified_at)
+                shutter_speed, gps_lat, gps_lng, thumbnail_path, file_hash, phash, country, city, file_modified_at)
             VALUES (:id, :filename, :original_path, :trash_path, :folder, :type,
                 :width, :height, :file_size, :duration, :date_taken, :location, :camera, :lens, :iso, :aperture,
-                :shutter_speed, :gps_lat, :gps_lng, :thumbnail_path, :file_hash, :file_modified_at)
-        """, entry)
+                :shutter_speed, :gps_lat, :gps_lng, :thumbnail_path, :file_hash, :phash, :country, :city, :file_modified_at)
+        """, {
+            "phash": None,
+            "country": None,
+            "city": None,
+            **entry,
+        })
         conn.commit()
     finally:
         conn.close()
@@ -760,6 +768,60 @@ def get_cleanup_data() -> dict:
                     similar_groups.append(group)
                     used.add(i)
 
+    # Similar videos across ALL folders: compare multi-frame pHashes ('h1:h2:h3')
+    # Ordered by file_size DESC so the highest-bitrate / largest copy is first ("KEEP")
+    all_videos = [dict(r) for r in conn.execute(
+        "SELECT * FROM photos WHERE type='video' AND phash IS NOT NULL ORDER BY file_size DESC, date_taken ASC"
+    ).fetchall()]
+
+    similar_video_groups = []
+    if len(all_videos) >= 2:
+        parsed_videos = []
+        for v in all_videos:
+            try:
+                frames = [int(part, 16) for part in str(v["phash"]).split(":") if part]
+                if frames:
+                    parsed_videos.append((v, frames, v.get("duration")))
+            except (TypeError, ValueError):
+                continue
+
+        def _videos_similar(
+            frames_a: list[int], dur_a: Optional[float], hash_a: Optional[str],
+            frames_b: list[int], dur_b: Optional[float], hash_b: Optional[str],
+        ) -> bool:
+            # Exact byte-identical copies are already reported in Exact Duplicates
+            if hash_a and hash_b and hash_a == hash_b:
+                return False
+            # Duration guard: allow ±2.5s or ±15% difference (handles container/trim padding)
+            if dur_a is not None and dur_b is not None and dur_a > 0 and dur_b > 0:
+                diff = abs(dur_a - dur_b)
+                if diff > max(2.5, max(dur_a, dur_b) * 0.15):
+                    return False
+            if len(frames_a) == len(frames_b):
+                dists = [(fa ^ fb).bit_count() for fa, fb in zip(frames_a, frames_b)]
+                avg_dist = sum(dists) / len(dists)
+                return avg_dist <= 10 and max(dists) <= 16
+            # Different frame count (e.g. short clip vs multi-frame): compare best matching frames
+            best = [min((fa ^ fb).bit_count() for fb in frames_b) for fa in frames_a]
+            return (sum(best) / len(best)) <= 9
+
+        used_v = set()
+        for i, (video, frames_i, dur_i) in enumerate(parsed_videos):
+            if i in used_v:
+                continue
+            group = [video]
+            hash_i = video.get("file_hash")
+            for j in range(i + 1, len(parsed_videos)):
+                if j in used_v:
+                    continue
+                other, frames_j, dur_j = parsed_videos[j]
+                if _videos_similar(frames_i, dur_i, hash_i, frames_j, dur_j, other.get("file_hash")):
+                    group.append(other)
+                    used_v.add(j)
+            if len(group) >= 2:
+                similar_video_groups.append(group)
+                used_v.add(i)
+
     # Short videos (<=3 seconds)
     short_videos = [dict(r) for r in conn.execute(
         "SELECT * FROM photos WHERE type='video' AND duration IS NOT NULL AND duration <= 3 ORDER BY date_taken DESC"
@@ -797,6 +859,7 @@ def get_cleanup_data() -> dict:
         "shortVideos": short_videos,
         "largeVideos": large_videos,
         "similarGroups": similar_groups,
+        "similarVideoGroups": similar_video_groups,
         "duplicateGroups": duplicate_groups,
     }
 
