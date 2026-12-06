@@ -141,15 +141,41 @@ export default function AlbumsView({ onSelectPhoto, addingPhotoIds, onAddComplet
     } catch { toast.error('Failed to add to album'); }
   };
 
-  const handleRemoveFromAlbum = async (photoId: string) => {
-    if (!selectedAlbum) return;
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [removingMode, setRemovingMode] = useState(false);
+  const [removeIds, setRemoveIds] = useState<Set<string>>(new Set());
+
+  const loadMoreAlbumPhotos = useCallback(async () => {
+    if (!selectedAlbum || loadingMore || albumPhotos.length >= albumTotal) return;
+    const gen = openGenRef.current;
+    setLoadingMore(true);
     try {
-      await removePhotosFromAlbum(selectedAlbum.id, [photoId]);
-      setAlbumPhotos(prev => prev.filter(p => p.id !== photoId));
-      setAlbumTotal(prev => prev - 1);
-      toast.success('Removed from album');
+      const res = await fetchAlbumPhotos(selectedAlbum.id, 500, albumPhotos.length);
+      if (gen !== openGenRef.current) return;
+      setAlbumPhotos(prev => {
+        const seen = new Set(prev.map(p => p.id));
+        const next = res.items.filter(p => !seen.has(p.id));
+        return next.length > 0 ? [...prev, ...next] : prev;
+      });
+    } catch {
+      toast.error('Failed to load more album photos');
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [selectedAlbum, loadingMore, albumPhotos.length, albumTotal]);
+
+  const handleRemoveSelected = async () => {
+    if (!selectedAlbum || removeIds.size === 0) return;
+    try {
+      const ids = Array.from(removeIds);
+      await removePhotosFromAlbum(selectedAlbum.id, ids);
+      setAlbumPhotos(prev => prev.filter(p => !removeIds.has(p.id)));
+      setAlbumTotal(prev => Math.max(0, prev - ids.length));
+      setRemoveIds(new Set());
+      setRemovingMode(false);
+      toast.success(`Removed ${ids.length} photo(s) from album`);
       loadAlbums();
-    } catch { toast.error('Failed to remove'); }
+    } catch { toast.error('Failed to remove from album'); }
   };
 
   // Album detail view
@@ -157,7 +183,7 @@ export default function AlbumsView({ onSelectPhoto, addingPhotoIds, onAddComplet
     return (
       <div className="flex flex-col h-full">
         <div className="flex items-center gap-3 px-3 sm:px-5 py-3 border-b border-border">
-          <button onClick={() => { setSelectedAlbum(null); setSelectingCover(false); }} className="p-1.5 rounded-md hover:bg-secondary transition-colors">
+          <button onClick={() => { setSelectedAlbum(null); setSelectingCover(false); setRemovingMode(false); setRemoveIds(new Set()); }} className="p-1.5 rounded-md hover:bg-secondary transition-colors">
             <ArrowLeft className="h-4 w-4 text-muted-foreground" />
           </button>
           <div className="flex-1 min-w-0">
@@ -172,10 +198,24 @@ export default function AlbumsView({ onSelectPhoto, addingPhotoIds, onAddComplet
               <Button size="sm" variant="outline" onClick={() => setSelectingCover(false)}>
                 Cancel
               </Button>
+            ) : removingMode ? (
+              <>
+                {removeIds.size > 0 && (
+                  <Button size="sm" variant="destructive" onClick={handleRemoveSelected}>
+                    <Trash2 className="h-3.5 w-3.5 mr-1" /> Remove {removeIds.size}
+                  </Button>
+                )}
+                <Button size="sm" variant="outline" onClick={() => { setRemovingMode(false); setRemoveIds(new Set()); }}>
+                  Done
+                </Button>
+              </>
             ) : (
               <>
                 <Button size="sm" variant="ghost" onClick={() => setSelectingCover(true)} title="Set cover photo">
                   <ImageIcon className="h-3.5 w-3.5 mr-1" /> Cover
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => { setRemovingMode(true); setRemoveIds(new Set()); }} title="Remove photos from album">
+                  <Trash2 className="h-3.5 w-3.5 mr-1" /> Remove
                 </Button>
                 <Button size="sm" variant="ghost" onClick={() => handleEdit(selectedAlbum)} title="Edit album">
                   <Pencil className="h-3.5 w-3.5" />
@@ -204,13 +244,20 @@ export default function AlbumsView({ onSelectPhoto, addingPhotoIds, onAddComplet
           ) : (
             <PhotoGrid
               photos={albumPhotos}
-              onSelect={selectingCover ? handleSetCover : onSelectPhoto}
-              hasMore={false}
-              loadingMore={false}
-              onLoadMore={() => {}}
-              deleteMode={false}
-              selectedIds={new Set()}
-              onToggleSelect={() => {}}
+              onSelect={selectingCover ? handleSetCover : removingMode ? undefined : onSelectPhoto}
+              hasMore={albumPhotos.length < albumTotal}
+              loadingMore={loadingMore}
+              onLoadMore={loadMoreAlbumPhotos}
+              deleteMode={removingMode}
+              selectedIds={removeIds}
+              onToggleSelect={(id) => {
+                setRemoveIds(prev => {
+                  const next = new Set(prev);
+                  if (next.has(id)) next.delete(id);
+                  else next.add(id);
+                  return next;
+                });
+              }}
             />
           )}
         </div>

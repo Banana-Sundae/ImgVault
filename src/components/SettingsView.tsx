@@ -127,11 +127,22 @@ export default function SettingsView({ onSelectPhoto }: SettingsViewProps) {
   }, []);
 
   // Load stats
+  const [statsError, setStatsError] = useState(false);
+  const loadStats = useCallback(() => {
+    setStatsError(false);
+    fetchStats()
+      .then(setStats)
+      .catch((e) => {
+        console.error(e);
+        setStatsError(true);
+      });
+  }, []);
+
   useEffect(() => {
-    if (tab === 'stats' && !stats) {
-      fetchStats().then(setStats).catch(console.error);
+    if (tab === 'stats' && !stats && !statsError) {
+      loadStats();
     }
-  }, [tab, stats]);
+  }, [tab, stats, statsError, loadStats]);
 
   const handleLangChange = async (lang: string) => {
     const prev = geocodeLang;
@@ -321,7 +332,7 @@ export default function SettingsView({ onSelectPhoto }: SettingsViewProps) {
         )}
 
         {tab === 'stats' && (
-          <StatsDashboard stats={stats} />
+          <StatsDashboard stats={stats} error={statsError} onRetry={loadStats} />
         )}
 
         {tab === 'trash' && (

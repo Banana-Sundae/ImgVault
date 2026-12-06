@@ -132,7 +132,7 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
     };
   }, []);
 
-  const { containerRef, zoom, isZoomed, resetZoom, imageStyle, handlers: zoomHandlers } = useImageZoom();
+  const { containerRef, zoom, isZoomed, resetZoom, imageStyle, handlers: zoomHandlers } = useImageZoom(photo.type !== 'video');
 
   // Touch/swipe state (only when not zoomed)
   const touchStart = useRef<{ x: number; y: number } | null>(null);
@@ -343,7 +343,7 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
         className="flex-1 flex min-h-0 relative"
         onClick={(e) => e.stopPropagation()}
         onTouchStart={(e) => { handleTouchStart(e); if (photo.type !== 'video') zoomHandlers.onTouchStart(e); }}
-        onTouchMove={(e) => { handleTouchMove(e); if (photo.type !== 'video') zoomHandlers.onTouchMove(e); }}
+        onTouchMove={(e) => { handleTouchMove(e); }}
         onTouchEnd={() => { handleTouchEnd(); if (photo.type !== 'video') zoomHandlers.onTouchEnd(); }}
       >
         {/* Desktop prev/next buttons — hidden when zoomed */}
@@ -392,7 +392,6 @@ export default function PhotoViewer({ photo, photos, onClose, onNavigate, onDele
               : undefined,
             transition: (swipeOffset || swipeY) ? 'none' : 'transform 0.3s ease',
           }}
-          onWheel={photo.type !== 'video' ? zoomHandlers.onWheel : undefined}
           onDoubleClick={photo.type !== 'video' ? zoomHandlers.onDoubleClick : undefined}
           onMouseDown={photo.type !== 'video' ? zoomHandlers.onMouseDown : undefined}
           onMouseMove={photo.type !== 'video' ? zoomHandlers.onMouseMove : undefined}

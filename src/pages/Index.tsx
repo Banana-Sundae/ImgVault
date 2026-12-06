@@ -203,11 +203,17 @@ export default function Index() {
   }, [loadPhotos, loadMapPhotos, viewMode]);
 
   // Load stats from server when switching to stats view
+  const [statsError, setStatsError] = useState(false);
   useEffect(() => {
-    if (viewMode === 'stats' && !stats) {
-      fetchStats().then(setStats).catch(console.error);
+    if (viewMode === 'stats' && !stats && !statsError) {
+      fetchStats()
+        .then(setStats)
+        .catch((e) => {
+          console.error(e);
+          setStatsError(true);
+        });
     }
-  }, [viewMode, stats]);
+  }, [viewMode, stats, statsError]);
 
   // Select All: make sure every matching item is loaded (not just the pages
   // scrolled so far), then select them all. Clicking again clears the selection.
@@ -378,7 +384,7 @@ export default function Index() {
                 }}
               />
             ) : viewMode === 'map' ? (
-              <PhotoMap photos={mapPhotos} onSelect={setSelectedPhoto} />
+              <PhotoMap photos={mapPhotos} onSelect={setSelectedPhoto} folder={selectedFolder} query={debouncedQuery} />
             ) : viewMode === 'cleanup' ? (
               <CleanupView onSelect={setSelectedPhoto} />
             ) : viewMode === 'trash' ? (
@@ -390,7 +396,14 @@ export default function Index() {
             ) : viewMode === 'settings' ? (
               <SettingsView onSelectPhoto={setSelectedPhoto} />
             ) : (
-              <StatsDashboard stats={stats} />
+              <StatsDashboard
+                stats={stats}
+                error={statsError}
+                onRetry={() => {
+                  setStatsError(false);
+                  fetchStats().then(setStats).catch(() => setStatsError(true));
+                }}
+              />
             )}
           </div>
         </main>

@@ -538,20 +538,7 @@ def list_photos(
         sort=sort, order=order, seed=seed,
     )
 
-    stale_paths = [
-        p["path"] for p in photos
-        if not os.path.exists(os.path.join(PHOTOS_DIR, p["path"]))
-    ]
-    if stale_paths:
-        purge_stale_photos(stale_paths)
-        photos = [p for p in photos if p["path"] not in set(stale_paths)]
-        total = max(0, total - len(set(stale_paths)))
-
-    # Format for frontend
-    items = []
-    for p in photos:
-        items.append(_format_photo(p))
-
+    items = [_format_photo(p) for p in photos]
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
@@ -567,16 +554,6 @@ def list_map_photos(
     limit: int = Query(20000, ge=1, le=100000),
 ):
     photos = get_map_photos(query=q, folder=folder, limit=limit)
-
-    stale_paths = [
-        p["path"] for p in photos
-        if not os.path.exists(os.path.join(PHOTOS_DIR, p["path"]))
-    ]
-    if stale_paths:
-        purge_stale_photos(stale_paths)
-        stale_path_set = set(stale_paths)
-        photos = [p for p in photos if p["path"] not in stale_path_set]
-
     items = [_format_photo(p) for p in photos]
     return {"items": items, "total": len(items)}
 

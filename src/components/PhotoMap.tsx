@@ -21,6 +21,8 @@ L.Icon.Default.mergeOptions({
 interface PhotoMapProps {
   photos: Photo[];
   onSelect: (photo: Photo) => void;
+  folder?: string | null;
+  query?: string;
 }
 
 function FitBounds({ points, hasFilters }: { points: { lat: number; lng: number }[]; hasFilters: boolean }) {
@@ -37,7 +39,7 @@ function FitBounds({ points, hasFilters }: { points: { lat: number; lng: number 
   return null;
 }
 
-export default function PhotoMap({ photos, onSelect }: PhotoMapProps) {
+export default function PhotoMap({ photos, onSelect, folder, query }: PhotoMapProps) {
   const [countryFilter, setCountryFilter] = useState('');
   const [cityFilter, setCityFilter] = useState('');
   const [showFilters, setShowFilters] = useState(false);
@@ -51,7 +53,12 @@ export default function PhotoMap({ photos, onSelect }: PhotoMapProps) {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    fetchMapClusters({ country: countryFilter || undefined, city: cityFilter || undefined })
+    fetchMapClusters({
+      folder: folder || undefined,
+      query: query || undefined,
+      country: countryFilter || undefined,
+      city: cityFilter || undefined,
+    })
       .then((data) => {
         if (cancelled) return;
         setClusters(data.clusters);
@@ -65,7 +72,7 @@ export default function PhotoMap({ photos, onSelect }: PhotoMapProps) {
         if (!cancelled) setLoading(false);
       });
     return () => { cancelled = true; };
-  }, [countryFilter, cityFilter]);
+  }, [folder, query, countryFilter, cityFilter]);
 
   // Load countries on mount
   useEffect(() => {
