@@ -3,6 +3,7 @@ import { Settings, Globe, RefreshCw, Loader2, Sparkles, BarChart3, Trash2, Sun, 
 import { cn } from '@/lib/utils';
 import { fetchSettings, updateSetting, fetchIndexStatus, triggerReindex, triggerQuickReindex, fetchStats } from '@/lib/api-client';
 import LoginSettings from '@/components/LoginSettings';
+import RedditSettings from '@/components/RedditSettings';
 import { toast } from 'sonner';
 import CleanupView from './CleanupView';
 import StatsDashboard from './StatsDashboard';
@@ -168,6 +169,9 @@ export default function SettingsView({ onSelectPhoto }: SettingsViewProps) {
           <div className="max-w-lg space-y-6">
             {/* Account */}
             <LoginSettings />
+
+            {/* Reddit login for profile downloads */}
+            <RedditSettings />
 
             {/* Appearance */}
             <section className="space-y-3">

@@ -231,7 +231,11 @@ Then run a **Quick Reindex** to see the files (the app does this for you). Outsi
 
 #### Signing in to Reddit
 
-Reddit blocks most downloads without a login, and new API apps now need Reddit's approval, so ImgVault signs in with the cookies of your own browser session. There are three ways to hand them over:
+Reddit blocks most downloads without a login, and new API apps now need Reddit's approval, so ImgVault signs in with the cookies of your own browser session.
+
+**Simplest: type them in under Settings → General → Reddit.** In your browser, go to reddit.com while signed in and open Developer Tools (Cmd + Option + I on a Mac, F12 elsewhere). In the **Application** tab (Firefox: **Storage**), open **Cookies → https://www.reddit.com**, copy the value of `reddit_session` (and `token_v2` if there is one), paste them into the Reddit section of ImgVault's settings and click **Save login**. ImgVault checks them with Reddit and shows the account name. The same section shows who you're signed in as, and lets you change or remove the login, or paste a full cookie export instead.
+
+The other ways to hand the login over:
 
 **From a computer, in one command (no extension needed).** `scripts/reddit_login.py` reads the Reddit login straight from your browser and sends it to ImgVault. Copy that one file to the computer you browse Reddit on, install yt-dlp (`pip install yt-dlp`), sign in on reddit.com, then run:
 
