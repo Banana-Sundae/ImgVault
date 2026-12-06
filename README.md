@@ -27,6 +27,8 @@ A self-hosted photo and video management application designed for **Unraid** and
 - **Photo Viewer** — Pinch-to-zoom on mobile, scroll-wheel and double-click zoom on desktop, persistent thumbnail strip, swipe navigation
 - **Settings Hub** — Centralized view for theme, language, reindexing, stats, cleanup and trash
 - **Trash / Recycle Bin** — Soft-delete with auto-purge after 30 days
+- **Upload** — Add photos and videos from any device straight into your library folders (drag & drop, any file size, streamed to disk), pick the destination folder or create a new one; files are indexed immediately
+- **Download from a link** — Paste a YouTube link (or one from the many other sites [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports, or a direct link to a photo/video) and it is downloaded as MP4 into the folder you choose, with live progress
 - **PWA Support** — Installable as a Progressive Web App with offline thumbnail caching via Service Worker
 - **Mobile Friendly** — Responsive minimalist dark theme with bottom navigation and iOS-aware layout
 
@@ -166,6 +168,8 @@ All configuration is done via environment variables:
 | `TRANSCODE_DIR` | `/data/transcoded` | Transcoded video cache directory |
 | `CONVERT_DIR` | `/data/converted` | Converted image cache directory |
 | `TRASH_DIR` | `/data/trash` | Trash/recycle bin directory |
+| `UPLOAD_TMP_DIR` | `/data/transcoded/_downloads` | Where link downloads are assembled before being moved into the library |
+| `IMGVAULT_MAX_DOWNLOADS` | `2` | How many link downloads run at the same time |
 | `IMGVAULT_IDLE_MINUTES` | `30` | Sign-in ends after this long without using the app |
 | `IMGVAULT_REMEMBER_DAYS` | `30` | The same, when "Keep me signed in" is ticked |
 
@@ -182,6 +186,15 @@ Login is off by default. Turn it on from **Settings → General → Account** by
 - Five wrong attempts from one device lock it out for 60 seconds.
 - **Forgot the password?** Delete `auth.json` from the database folder and restart the container. Login will be off again and you can set a new one.
 - Traffic on your local network is plain HTTP, so don't reuse an important password.
+
+### Uploading
+
+Click **Upload** in the top bar. The destination defaults to the folder you're viewing; pick any other folder or create a new one with the folder **+** button.
+
+- **Files** — drag & drop or browse. Files of any size are streamed straight to disk (no size limit in the bundled nginx). A name that's already taken gets ` (1)`, ` (2)`, … added; nothing is ever overwritten. The file's own modified date is kept, so photos without EXIF dates still land on the right day in the timeline.
+- **From link** — paste a link and ImgVault downloads it with yt-dlp, preferring H.264/AAC MP4 so it plays in every browser. The file gets the video's publish date. Downloads continue if you close the window.
+- The photos folder (`/data/photos`) must be mapped **read-write** for uploads.
+- Sites like YouTube change often and yt-dlp is updated to keep up; it isn't pinned, so rebuilding / pulling a new image picks up the latest version. If YouTube downloads start failing, update the container first.
 
 ---
 
@@ -238,6 +251,18 @@ All endpoints are prefixed with `/api/`.
 |--------|----------|-------------|
 | `GET` | `/api/cleanup` | Get duplicate and similar photo groups |
 | `GET` | `/api/duplicates` | Get exact duplicate file groups |
+
+### Upload
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/api/upload/folders` | All folders in the library on disk, including empty ones |
+| `POST` | `/api/upload/folders` | Create a folder (`{"parent": "Trips", "name": "Summer"}`) |
+| `POST` | `/api/upload?filename=…&folder=…&last_modified=…` | Upload one file; the request body is the raw file |
+| `POST` | `/api/upload/url` | Download from a link with yt-dlp (`{"url": "…", "folder": "…"}`); returns a job |
+| `GET` | `/api/upload/jobs` | List link downloads and their progress |
+| `GET` | `/api/upload/jobs/{id}` | One download's progress |
+| `DELETE` | `/api/upload/jobs/{id}` | Cancel a running download, or dismiss a finished one |
 
 ### Trash
 

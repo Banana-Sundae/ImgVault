@@ -1,4 +1,4 @@
-import { PanelLeft, LayoutGrid, Map, Loader2, Trash2, ImageIcon, Film, Pencil, FolderHeart, Clock, FolderPlus, Settings } from 'lucide-react';
+import { PanelLeft, LayoutGrid, Map, Loader2, Trash2, ImageIcon, Film, Pencil, FolderHeart, Clock, FolderPlus, Settings, Upload } from 'lucide-react';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
 import { useEffect, useState, useCallback, useRef } from 'react';
@@ -23,6 +23,8 @@ interface AppHeaderProps {
   onDeleteSelected?: () => void;
   onReindexComplete?: () => void;
   onAddToAlbumComplete?: () => void;
+  onUpload?: () => void;
+  uploadBusy?: boolean;
 }
 
 const views: { mode: ViewMode; icon: typeof LayoutGrid; label: string }[] = [
@@ -142,7 +144,7 @@ function AddToAlbumButton({ selectedIds, onComplete }: { selectedIds?: Set<strin
   );
 }
 
-export default function AppHeader({ onToggleSidebar, viewMode, onViewModeChange, typeFilter, onTypeFilterChange, deleteMode, onDeleteModeChange, selectedCount = 0, selectedIds, onDeleteSelected, onReindexComplete, onAddToAlbumComplete }: AppHeaderProps) {
+export default function AppHeader({ onToggleSidebar, viewMode, onViewModeChange, typeFilter, onTypeFilterChange, deleteMode, onDeleteModeChange, selectedCount = 0, selectedIds, onDeleteSelected, onReindexComplete, onAddToAlbumComplete, onUpload, uploadBusy }: AppHeaderProps) {
   const { status: indexStatus } = useIndexStatus();
   const isMobile = useIsMobile();
   const wasRunningRef = useRef(false);
@@ -235,6 +237,18 @@ export default function AppHeader({ onToggleSidebar, viewMode, onViewModeChange,
         )}
 
         <div className="flex-1" />
+
+        {onUpload && (
+          <button
+            onClick={onUpload}
+            className="relative inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-md text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors active:scale-95"
+            aria-label="Upload photos and videos"
+            title="Upload photos and videos"
+          >
+            {uploadBusy ? <Loader2 className="h-4 w-4 animate-spin text-primary" /> : <Upload className="h-4 w-4" />}
+            <span className="hidden sm:inline">Upload</span>
+          </button>
+        )}
 
         <div className="hidden lg:flex items-center bg-muted rounded-lg p-0.5 gap-0.5">
           {views.map(({ mode, icon: Icon, label }) => (

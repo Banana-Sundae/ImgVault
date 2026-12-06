@@ -10,9 +10,11 @@ from contextlib import asynccontextmanager
 
 from pydantic import BaseModel
 from fastapi import FastAPI, Query, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 import auth
+import uploads
 
 from database import (
     init_db, upsert_photo, upsert_photos_batch, search_photos, get_folder_tree, get_photo_by_id,
@@ -278,7 +280,9 @@ def run_indexer(force_full: bool = False, quick: bool = False):
         if batch:
             upsert_photos_batch(batch)
 
-        # Clean up removed files
+        # Clean up removed files. Walk the disk again: files uploaded while this scan
+        # was running are not in the earlier list and must not be dropped.
+        current_paths = get_current_media_paths()
         removed = remove_missing_photos(current_paths)
         if removed:
             for entry in removed:
@@ -320,6 +324,7 @@ def purge_stale_photos(paths: list[str]) -> list[dict]:
 async def lifespan(app: FastAPI):
     # Startup: init DB and run initial index
     init_db()
+    uploads.cleanup_stale_temp_files()
     thread = threading.Thread(target=run_indexer, daemon=True)
     thread.start()
     yield
@@ -1224,3 +1229,140 @@ def update_setting(key: str, body: SettingUpdate):
         raise HTTPException(status_code=400, detail=f"Unknown setting: {key}")
     set_setting(key, body.value)
     return {"ok": True, "key": key, "value": body.value}
+
+
+# ── Upload endpoints ──────────────────────────────────────────────
+
+def _index_uploaded_file(abs_path: str) -> Optional[str]:
+    """Index one new file straight away so it shows up without a rescan. Returns its id."""
+    result = _process_single_file((abs_path, PHOTOS_DIR, {}, get_setting("geocode_language", "en")))
+    if not result:
+        return None
+    upsert_photo(result)
+    _cleanup_cache["data"] = None   # duplicates / cleanup suggestions may have changed
+    return result["id"]
+
+
+download_manager = uploads.DownloadManager(on_file_ready=_index_uploaded_file)
+
+
+def _bad_request(e: Exception):
+    raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/upload/folders")
+def upload_folders():
+    """Every folder in the library on disk, including empty ones (the sidebar only shows
+    folders that already hold media)."""
+    return {"folders": uploads.list_library_folders()}
+
+
+class CreateFolderRequest(BaseModel):
+    parent: Optional[str] = None   # "" / null = top level
+    name: str
+
+
+@app.post("/api/upload/folders")
+def upload_create_folder(req: CreateFolderRequest):
+    try:
+        path = uploads.create_library_folder(req.parent, req.name)
+    except uploads.UploadError as e:
+        _bad_request(e)
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"Could not create folder: {e.strerror}")
+    logger.info(f"Created folder: {path}")
+    return {"path": path}
+
+
+@app.post("/api/upload")
+async def upload_file(
+    request: Request,
+    filename: str = Query(..., max_length=512),
+    folder: str = Query("", max_length=1024),
+    last_modified: Optional[float] = Query(None, description="File's own modified time, ms since epoch"),
+):
+    """Upload one photo or video. The request body is the raw file; it is streamed to disk,
+    so files of any size work without being held in memory or in /tmp."""
+    try:
+        dest_dir, _ = uploads.resolve_folder(folder)
+        name = uploads.sanitize_filename(filename)
+    except uploads.UploadError as e:
+        _bad_request(e)
+
+    tmp_path = uploads.temp_upload_path(dest_dir)
+    size = 0
+    try:
+        with open(tmp_path, "wb") as out:
+            async for chunk in request.stream():
+                if chunk:
+                    out.write(chunk)
+                    size += len(chunk)
+    except Exception as e:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        logger.warning(f"Upload of {name} interrupted: {e}")
+        raise HTTPException(status_code=400, detail="Upload was interrupted")
+
+    if size == 0:
+        os.remove(tmp_path)
+        raise HTTPException(status_code=400, detail="The file is empty")
+
+    # Keep the file's own date: it's the fallback when there's no EXIF date
+    mtime = last_modified / 1000 if last_modified and last_modified > 0 else None
+    try:
+        final_path = await run_in_threadpool(uploads.place_file, tmp_path, dest_dir, name, mtime)
+    except OSError as e:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise HTTPException(status_code=500, detail=f"Could not save file: {e.strerror}")
+
+    rel_path = os.path.relpath(final_path, PHOTOS_DIR).replace(os.sep, "/")
+    logger.info(f"Uploaded: {rel_path} ({size} bytes)")
+
+    photo = None
+    try:
+        photo_id = await run_in_threadpool(_index_uploaded_file, final_path)
+        if photo_id:
+            p = get_photo_by_id(photo_id)
+            photo = _format_photo(p) if p else None
+    except Exception as e:
+        logger.warning(f"Indexing uploaded file failed for {rel_path}: {e}")
+
+    return {"path": rel_path, "filename": os.path.basename(final_path), "photo": photo}
+
+
+class UrlUploadRequest(BaseModel):
+    url: str
+    folder: Optional[str] = None
+
+
+@app.post("/api/upload/url")
+def upload_from_url(req: UrlUploadRequest):
+    """Download a video (YouTube and the many other sites yt-dlp supports) or a direct
+    link to a photo/video into the library. Returns a job to poll."""
+    try:
+        job = download_manager.start(req.url, req.folder)
+    except uploads.UploadError as e:
+        _bad_request(e)
+    return job.to_dict()
+
+
+@app.get("/api/upload/jobs")
+def list_upload_jobs():
+    return {"items": [j.to_dict() for j in download_manager.list_jobs()]}
+
+
+@app.get("/api/upload/jobs/{job_id}")
+def get_upload_job(job_id: str):
+    job = download_manager.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job.to_dict()
+
+
+@app.delete("/api/upload/jobs/{job_id}")
+def cancel_upload_job(job_id: str):
+    """Cancel a running download, or dismiss a finished one."""
+    if not download_manager.cancel_or_dismiss(job_id):
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"ok": True}
