@@ -30,6 +30,7 @@ A self-hosted photo and video management application designed for **Unraid** and
 - **Trash / Recycle Bin** — Soft-delete with auto-purge after 30 days
 - **Upload** — Add photos and videos from any device straight into your library folders (drag & drop, any file size, streamed to disk), pick the destination folder or create a new one; files are indexed immediately
 - **Download from a link** — Paste a YouTube link (or one from the many other sites [yt-dlp](https://github.com/yt-dlp/yt-dlp) supports, or a direct link to a photo/video) and it is downloaded as MP4 into the folder you choose, with live progress
+- **Reddit profile downloader** — A command-line script that saves every photo and video a Reddit user has posted (galleries, Reddit videos, Imgur, Redgifs, YouTube and other links via yt-dlp) straight into a library folder — see [Downloading a Reddit profile](#downloading-a-reddit-profile)
 - **PWA Support** — Installable as a Progressive Web App with offline thumbnail caching via Service Worker
 - **Mobile Friendly** — Responsive minimalist dark theme with bottom navigation and iOS-aware layout
 
@@ -196,6 +197,24 @@ Click **Upload** in the top bar. The destination defaults to the folder you're v
 - **From link** — paste a link and ImgVault downloads it with yt-dlp, preferring H.264/AAC MP4 so it plays in every browser. The file gets the video's publish date. Downloads continue if you close the window.
 - The photos folder (`/data/photos`) must be mapped **read-write** for uploads.
 - Sites like YouTube change often and yt-dlp is updated to keep up; it isn't pinned, so rebuilding / pulling a new image picks up the latest version. If YouTube downloads start failing, update the container first.
+
+### Downloading a Reddit profile
+
+`scripts/reddit_download.py` downloads every photo and video a Reddit user has submitted. Images and galleries are fetched directly at original quality; Reddit-hosted videos and links to other sites (Redgifs, Imgur albums, YouTube, Streamable, …) are handed to yt-dlp, which also merges Reddit's separate audio track. Text posts and links to articles are skipped.
+
+It's included in the image, so on Unraid you can save straight into the library:
+
+```bash
+docker exec -it imgvault python /app/scripts/reddit_download.py SomeUser -o /data/photos/Reddit/SomeUser
+```
+
+Then run a **Quick Reindex** to see the files. Outside Docker you need Python 3.9+, `pip install yt-dlp` and ffmpeg.
+
+- Accepts `SomeUser`, `u/SomeUser` or a profile link.
+- Files are named `YYYY-MM-DD_Title_postid.ext` (galleries get `_01`, `_02`, …) and dated to the post, so they land on the right day in the timeline.
+- Finished posts are recorded in `.reddit-archive.txt` in the output folder, so running it again only downloads new posts. Add `--update` to stop at the first post already downloaded (handy for a scheduled User Script); posts that failed are retried next time.
+- Other options: `--dry-run` (just list the media), `--limit N`, `--no-images`, `--no-videos`, `--sort top --time all` (Reddit only lists about 1000 posts per sort order, so this reaches older ones), `--cookies FILE` for age-restricted videos, `-v` for yt-dlp output. See `--help`.
+- If Reddit answers **403**, it is blocking anonymous access: create a free *script* app at <https://www.reddit.com/prefs/apps> and pass its id and secret as `REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET` (e.g. `docker exec -e REDDIT_CLIENT_ID=… -e REDDIT_CLIENT_SECRET=… imgvault python …`). Add `REDDIT_USERNAME` / `REDDIT_PASSWORD` to see NSFW posts the way your account does.
 
 ---
 
