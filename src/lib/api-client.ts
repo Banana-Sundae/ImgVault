@@ -611,12 +611,12 @@ export async function fetchRedditLogin(): Promise<RedditLogin> {
   return uploadApi(`${API_BASE}/reddit/login`);
 }
 
-/** Save a cookies export (cookies.txt or JSON). The server checks it with Reddit first. */
-export async function saveRedditLogin(file: File): Promise<RedditLogin> {
+/** Save a cookies export (cookies.txt or JSON), as a file or pasted text. Checked with Reddit first. */
+export async function saveRedditLogin(cookies: File | string): Promise<RedditLogin> {
   return uploadApi(`${API_BASE}/reddit/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain' },
-    body: await file.text(),
+    body: typeof cookies === 'string' ? cookies : await cookies.text(),
   });
 }
 

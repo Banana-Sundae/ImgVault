@@ -231,11 +231,21 @@ Then run a **Quick Reindex** to see the files (the app does this for you). Outsi
 
 #### Signing in to Reddit
 
-Reddit blocks most downloads without a login, and new API apps now need Reddit's approval, so ImgVault signs in with the cookies of your own browser session:
+Reddit blocks most downloads without a login, and new API apps now need Reddit's approval, so ImgVault signs in with the cookies of your own browser session. There are three ways to hand them over:
 
-1. In your browser, sign in on reddit.com.
-2. Install a cookie export extension such as **Get cookies.txt LOCALLY** or **Cookie-Editor**, and export the cookies while on reddit.com (Netscape `cookies.txt` or JSON).
-3. In ImgVault, open **Upload → From link** and paste a profile link. Under the Reddit options, click **Sign in…** and choose the file.
+**From a computer, in one command (no extension needed).** `scripts/reddit_login.py` reads the Reddit login straight from your browser and sends it to ImgVault. Copy that one file to the computer you browse Reddit on, install yt-dlp (`pip install yt-dlp`), sign in on reddit.com, then run:
+
+```bash
+python reddit_login.py --browser firefox --imgvault http://tower:8180
+```
+
+- Works with Firefox on every system, and with Chrome, Edge, Brave and friends on macOS and Linux. On Windows, recent Chrome-based browsers lock their cookies so they can't be read; use Firefox there.
+- If ImgVault has a login, the script asks for its password (or reads `IMGVAULT_USER` / `IMGVAULT_PASSWORD`), and signs out again afterwards.
+- Run it on a schedule (Task Scheduler, cron) to keep the login fresh. `--profile` picks a browser profile; `--output FILE` saves the cookies to a file instead.
+
+**From Android (or any browser), by pasting.** Install **Cookie-Editor** (Firefox for Android runs it too), open reddit.com while signed in, and use **Export → JSON**, which copies the cookies. Then in ImgVault open **Upload → From link**, paste a profile link, click **Paste** under the Reddit options, paste and **Save login**. On an iPhone, do this once from a computer instead; the login lasts until it expires or you sign out of Reddit.
+
+**From a file.** Export with **Get cookies.txt LOCALLY** or Cookie-Editor to a file and click **Sign in…** instead of **Paste**.
 
 The cookies are checked with Reddit, then only the reddit.com ones are kept, in `reddit_cookies.txt` next to the database (readable only by the container's user, never sent back to the browser). They're used for the profile listing and for Reddit videos, and refreshed cookies from Reddit are saved back so the login lasts. The window shows which account is signed in; **Remove** deletes them.
 

@@ -214,16 +214,20 @@ function RedditLoginControl() {
   const [login, setLogin] = useState<RedditLogin | null>(null);
   const [busy, setBusy] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
+  const [pasting, setPasting] = useState(false);
+  const [pasted, setPasted] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => { fetchRedditLogin().then(setLogin).catch(() => setLogin(null)); }, []);
 
-  const handleFile = async (file: File) => {
+  const handleSave = async (cookies: File | string) => {
     setBusy(true);
     try {
-      const next = await saveRedditLogin(file);
+      const next = await saveRedditLogin(cookies);
       setLogin(next);
       setShowHelp(false);
+      setPasting(false);
+      setPasted('');
       toast.success(next.user ? `Signed in to Reddit as u/${next.user}` : 'Reddit login saved');
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Could not save the Reddit login');
@@ -265,6 +269,9 @@ function RedditLoginControl() {
         <button type="button" className="text-primary hover:underline shrink-0" disabled={busy} onClick={() => inputRef.current?.click()}>
           {login.signedIn ? 'Change' : 'Sign in…'}
         </button>
+        <button type="button" className="text-primary hover:underline shrink-0" disabled={busy} onClick={() => setPasting((v) => !v)}>
+          Paste
+        </button>
         {login.signedIn && (
           <button type="button" className="text-muted-foreground hover:text-foreground hover:underline shrink-0" disabled={busy} onClick={handleRemove}>
             Remove
@@ -281,18 +288,42 @@ function RedditLoginControl() {
         className="hidden"
         onChange={(e) => {
           const file = e.target.files?.[0];
-          if (file) handleFile(file);
+          if (file) handleSave(file);
           e.target.value = '';
         }}
       />
+      {pasting && (
+        <div className="space-y-1.5 fade-in">
+          <textarea
+            autoFocus
+            value={pasted}
+            onChange={(e) => setPasted(e.target.value)}
+            placeholder="Paste the exported Reddit cookies (JSON or cookies.txt)…"
+            spellCheck={false}
+            autoComplete="off"
+            className="w-full h-20 rounded-md border border-input bg-background px-2 py-1.5 text-[11px] font-mono resize-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          />
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => { setPasting(false); setPasted(''); }}>Cancel</Button>
+            <Button size="sm" className="h-7 text-xs" disabled={!pasted.trim() || busy} onClick={() => handleSave(pasted)}>
+              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Save login'}
+            </Button>
+          </div>
+        </div>
+      )}
       {showHelp && (
-        <ol className="text-[11px] text-muted-foreground list-decimal pl-4 space-y-0.5">
-          <li>In your browser, sign in on reddit.com.</li>
-          <li>Install a cookie export extension, e.g. “Get cookies.txt LOCALLY” or “Cookie-Editor”.</li>
-          <li>On reddit.com, export the cookies (cookies.txt or JSON) to a file.</li>
-          <li>Click <span className="text-foreground">Sign in…</span> and choose that file. It's checked with Reddit, then kept privately on the server.</li>
-          <li>The file is a login to your Reddit account: delete it from your computer afterwards. Signing out on reddit.com ends it.</li>
-        </ol>
+        <div className="text-[11px] text-muted-foreground space-y-1">
+          <ol className="list-decimal pl-4 space-y-0.5">
+            <li>In your browser, sign in on reddit.com.</li>
+            <li>Install a cookie export extension, e.g. “Cookie-Editor” or “Get cookies.txt LOCALLY”. On Android, use Firefox: it runs Cookie-Editor too.</li>
+            <li>On reddit.com, export the cookies: Cookie-Editor's <span className="text-foreground">Export → JSON</span> copies them, then click <span className="text-foreground">Paste</span> here. Or save them to a file and click <span className="text-foreground">Sign in…</span>.</li>
+            <li>They're checked with Reddit, then kept privately on the server. An exported file is a login to your account: delete it afterwards.</li>
+          </ol>
+          <p>
+            On a computer you can skip the extension: <span className="font-mono text-foreground">scripts/reddit_login.py</span> reads
+            the login straight from Firefox (or Chrome on Mac/Linux) and sends it here. See the README.
+          </p>
+        </div>
       )}
     </div>
   );
