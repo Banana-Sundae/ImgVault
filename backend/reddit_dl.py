@@ -495,6 +495,7 @@ class Options:
     generic: bool = False        # let yt-dlp try any web page, not just sites it knows
     update: bool = False         # stop at the first post that was already downloaded
     limit: int = 0               # stop after this many posts (0 = all)
+    max_age_days: Optional[float] = None   # only download posts from the last N days (None = all time)
     sort: str = "new"
     time_filter: str = "all"
     pause: float = 1.0           # seconds between Reddit page requests
@@ -567,6 +568,7 @@ class ProfileDownloader:
             o.verbose, o.reddit_cookies, should_cancel=self._should_cancel,
         )
         seen: set[str] = set()
+        cutoff_utc = (time.time() - o.max_age_days * 86400.0) if (o.max_age_days and o.max_age_days > 0) else None
 
         for post in reddit.submissions(self.user, o.sort, o.time_filter, o.pause):
             self._check_cancel()
@@ -576,6 +578,16 @@ class ProfileDownloader:
             if post_id in seen:
                 continue
             seen.add(post_id)
+
+            if cutoff_utc is not None:
+                created_utc = float(post.get("created_utc") or 0)
+                if created_utc and created_utc < cutoff_utc:
+                    # Profile-pinned posts appear first even when old; skip them rather than stopping early
+                    if o.sort == "new" and not (post.get("pinned") or post.get("stickied")):
+                        self._log(f"Reached posts older than {o.max_age_days:g} day(s); stopping.", False)
+                        break
+                    continue
+
             self.stats["posts"] += 1
 
             if post_id in archive:
@@ -585,7 +597,8 @@ class ProfileDownloader:
                     break
                 continue
 
-            media = media_in_post(post)
+            all_media = media_in_post(post)
+            media = all_media
             if not o.images:
                 media = [m for m in media if m.via_ytdlp or _ext_of(m.url) in VIDEO_EXTS]
             if not o.videos:
@@ -601,7 +614,8 @@ class ProfileDownloader:
                     self._log(f"    {'yt-dlp' if m.via_ytdlp else 'direct'}  {m.url}", False)
                 continue
 
-            if self._download_post(post, media):   # failed posts are retried on the next run
+            if self._download_post(post, media) and len(media) == len(all_media):
+                # Only mark the whole post done if no media items were filtered out by type
                 self._remember(post_id)
 
         self.current = None
@@ -883,6 +897,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--time", default="all", choices=["hour", "day", "week", "month", "year", "all"],
                    help="time window for --sort top/controversial (default: all)")
     p.add_argument("--limit", type=int, default=0, help="stop after this many posts (default: all)")
+    p.add_argument("--days", type=float, default=None, metavar="N",
+                   help="only download posts from the most recent N days")
     p.add_argument("--update", action="store_true",
                    help="stop at the first post that was already downloaded (for regular re-runs)")
     p.add_argument("--no-images", action="store_true", help="skip photos")
@@ -915,7 +931,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     opts = Options(
         images=not args.no_images, videos=not args.no_videos, generic=args.generic,
-        update=args.update, limit=args.limit, sort=args.sort, time_filter=args.time,
+        update=args.update, limit=args.limit, max_age_days=args.days, sort=args.sort, time_filter=args.time,
         pause=args.pause, cookies=args.cookies, cookies_from_browser=args.cookies_from_browser,
         verbose=args.verbose, dry_run=args.dry_run, reddit_cookies=args.reddit_cookies,
     )

@@ -569,6 +569,8 @@ export function uploadFile(
 
 export type DownloadStatus = 'queued' | 'downloading' | 'processing' | 'done' | 'error' | 'cancelled';
 
+export type RedditMediaType = 'all' | 'videos' | 'images';
+
 /** Progress of a job that downloads everything a Reddit user has posted. */
 export interface RedditProgress {
   user: string;
@@ -582,6 +584,10 @@ export interface RedditProgress {
   duplicates: number;
   /** Title of the post being downloaded right now */
   current: string | null;
+  /** Optional cutoff in days applied when starting the job */
+  maxAgeDays?: number | null;
+  /** Media filter applied when starting the job */
+  mediaType?: RedditMediaType;
 }
 
 export interface DownloadJob {
@@ -605,6 +611,12 @@ export interface DownloadJob {
   createdAt: string;
 }
 
+export interface RedditDownloadOptions {
+  userSubfolder?: boolean;
+  maxAgeDays?: number | null;
+  mediaType?: RedditMediaType;
+}
+
 /**
  * Download a video (YouTube and other sites, via yt-dlp) or a direct media link into a folder.
  * A Reddit profile link downloads everything that user has posted, into a subfolder named after them.
@@ -612,13 +624,20 @@ export interface DownloadJob {
 export async function startUrlDownload(
   url: string,
   folder: string,
-  /** Reddit profiles: save into a subfolder named after the user (default) or straight into `folder` */
-  userSubfolder = true,
+  /** Reddit profiles: options or legacy boolean for userSubfolder */
+  options: boolean | RedditDownloadOptions = true,
 ): Promise<DownloadJob> {
+  const opts: RedditDownloadOptions = typeof options === 'boolean' ? { userSubfolder: options } : options;
   return uploadApi(`${API_BASE}/upload/url`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url, folder, user_subfolder: userSubfolder }),
+    body: JSON.stringify({
+      url,
+      folder,
+      user_subfolder: opts.userSubfolder ?? true,
+      max_age_days: opts.maxAgeDays ?? null,
+      media_type: opts.mediaType ?? 'all',
+    }),
   });
 }
 

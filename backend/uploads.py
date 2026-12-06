@@ -307,11 +307,21 @@ class _Cancelled(Exception):
 
 
 class DownloadJob:
-    def __init__(self, url: str, folder_abs: str, folder_rel: str, reddit_user: Optional[str] = None):
+    def __init__(
+        self,
+        url: str,
+        folder_abs: str,
+        folder_rel: str,
+        reddit_user: Optional[str] = None,
+        max_age_days: Optional[int] = None,
+        media_type: str = "all",
+    ):
         self.id = uuid.uuid4().hex[:12]
         self.url = url
         self.kind = "reddit" if reddit_user else "link"
         self.reddit_user = reddit_user
+        self.max_age_days = max_age_days
+        self.media_type = media_type
         self.reddit: Optional[reddit_dl.ProfileDownloader] = None   # live progress of a profile job
         self.folder_abs = folder_abs
         self.folder = folder_rel
@@ -342,6 +352,8 @@ class DownloadJob:
                 "failed": stats.get("failed", 0),
                 "duplicates": stats.get("duplicates", 0),
                 "current": self.reddit.current if self.reddit else None,
+                "maxAgeDays": self.max_age_days,
+                "mediaType": self.media_type,
             }
         return {
             "id": self.id,
@@ -377,18 +389,33 @@ class DownloadManager:
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_DOWNLOADS, thread_name_prefix="download")
 
-    def start(self, url: str, folder: Optional[str], user_subfolder: bool = True) -> DownloadJob:
+    def start(
+        self,
+        url: str,
+        folder: Optional[str],
+        user_subfolder: bool = True,
+        max_age_days: Optional[int] = None,
+        media_type: str = "all",
+    ) -> DownloadJob:
         url = (url or "").strip()
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise UploadError("Enter a full http:// or https:// link")
         _reject_local_host(parsed.hostname or "")
+        if media_type not in ("all", "videos", "images"):
+            raise UploadError("Invalid media filter")
+        if max_age_days is not None and (max_age_days < 1 or max_age_days > 36500):
+            raise UploadError("Recent days filter must be between 1 and 36500")
         reddit_user = reddit_dl.profile_user_from_url(url)
         if reddit_user and user_subfolder:
             folder_abs, folder_rel = self._reddit_folder(folder, reddit_user)
         else:
             folder_abs, folder_rel = resolve_folder(folder)
-        job = DownloadJob(url, folder_abs, folder_rel, reddit_user)
+        job = DownloadJob(
+            url, folder_abs, folder_rel, reddit_user,
+            max_age_days=max_age_days if reddit_user else None,
+            media_type=media_type if reddit_user else "all",
+        )
         with self._lock:
             self._prune()
             if reddit_user and any(
@@ -514,6 +541,9 @@ class DownloadManager:
         job.reddit = reddit_dl.ProfileDownloader(
             job.reddit_user, job.folder_abs,
             reddit_dl.Options(
+                images=job.media_type in ("all", "images"),
+                videos=job.media_type in ("all", "videos"),
+                max_age_days=job.max_age_days,
                 work_dir=work_dir,
                 reddit_cookies=reddit_cookies_path() if os.path.isfile(reddit_cookies_path()) else None,
             ),

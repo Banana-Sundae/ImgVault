@@ -1446,6 +1446,10 @@ class UrlUploadRequest(BaseModel):
     # Reddit profile links only: save into a subfolder named after the user (default),
     # or straight into `folder`
     user_subfolder: bool = True
+    # Reddit profile links only: limit to posts from the most recent N days (None = all time)
+    max_age_days: Optional[int] = None
+    # Reddit profile links only: 'all' (default), 'videos', or 'images'
+    media_type: str = "all"
 
 
 @app.post("/api/upload/url")
@@ -1454,7 +1458,13 @@ def upload_from_url(req: UrlUploadRequest):
     link to a photo/video into the library. A Reddit profile link downloads every photo
     and video that user has posted, into a subfolder named after them. Returns a job to poll."""
     try:
-        job = download_manager.start(req.url, req.folder, user_subfolder=req.user_subfolder)
+        job = download_manager.start(
+            req.url,
+            req.folder,
+            user_subfolder=req.user_subfolder,
+            max_age_days=req.max_age_days,
+            media_type=req.media_type,
+        )
     except uploads.UploadError as e:
         _bad_request(e)
     return job.to_dict()
