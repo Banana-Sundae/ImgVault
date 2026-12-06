@@ -20,6 +20,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import {
   fetchLibraryFolders, createLibraryFolder, uploadFile, startUrlDownload,
   fetchDownloadJobs, cancelDownloadJob, type DownloadJob,
+  fetchRedditLogin, saveRedditLogin, removeRedditLogin, type RedditLogin,
 } from '@/lib/api-client';
 
 // Keep in step with IMAGE_EXTENSIONS / VIDEO_EXTENSIONS in backend/indexer.py
@@ -201,6 +202,131 @@ function StatusIcon({ status }: { status: ItemStatus | DownloadJob['status'] }) 
     return <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />;
   }
   return null;
+}
+
+// ── Reddit login ──────────────────────────────────────────────────
+
+/**
+ * Reddit blocks most downloads without a login, and new API apps need Reddit's approval,
+ * so we sign in with cookies exported from the user's own browser.
+ */
+function RedditLoginControl() {
+  const [login, setLogin] = useState<RedditLogin | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [pasting, setPasting] = useState(false);
+  const [pasted, setPasted] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => { fetchRedditLogin().then(setLogin).catch(() => setLogin(null)); }, []);
+
+  const handleSave = async (cookies: File | string) => {
+    setBusy(true);
+    try {
+      const next = await saveRedditLogin(cookies);
+      setLogin(next);
+      setShowHelp(false);
+      setPasting(false);
+      setPasted('');
+      toast.success(next.user ? `Signed in to Reddit as u/${next.user}` : 'Reddit login saved');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not save the Reddit login');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemove = async () => {
+    setBusy(true);
+    try {
+      setLogin(await removeRedditLogin());
+      toast.success('Reddit login removed');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not remove the Reddit login');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!login) return null;
+  if (login.usingApiApp) {
+    return <p className="text-[11px] text-muted-foreground">Signed in to Reddit with the app set in the container settings.</p>;
+  }
+
+  return (
+    <div className="space-y-1.5 border-t border-border/60 pt-1.5">
+      <div className="flex items-center gap-2 text-[11px]">
+        {login.signedIn ? (
+          <span className="flex items-center gap-1.5 text-foreground min-w-0">
+            <CheckCircle2 className="h-3.5 w-3.5 text-primary shrink-0" />
+            <span className="truncate">{login.user ? <>Signed in to Reddit as <span className="font-medium">u/{login.user}</span></> : 'Reddit login saved'}</span>
+          </span>
+        ) : (
+          <span className="text-muted-foreground">Not signed in to Reddit — it usually blocks downloads without a login.</span>
+        )}
+        <div className="flex-1" />
+        {busy && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground shrink-0" />}
+        <button type="button" className="text-primary hover:underline shrink-0" disabled={busy} onClick={() => inputRef.current?.click()}>
+          {login.signedIn ? 'Change' : 'Sign in…'}
+        </button>
+        <button type="button" className="text-primary hover:underline shrink-0" disabled={busy} onClick={() => setPasting((v) => !v)}>
+          Paste
+        </button>
+        {login.signedIn && (
+          <button type="button" className="text-muted-foreground hover:text-foreground hover:underline shrink-0" disabled={busy} onClick={handleRemove}>
+            Remove
+          </button>
+        )}
+        <button type="button" className="text-muted-foreground hover:text-foreground hover:underline shrink-0" onClick={() => setShowHelp((v) => !v)}>
+          How?
+        </button>
+      </div>
+      <input
+        ref={inputRef}
+        type="file"
+        accept=".txt,.json,text/plain,application/json"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) handleSave(file);
+          e.target.value = '';
+        }}
+      />
+      {pasting && (
+        <div className="space-y-1.5 fade-in">
+          <textarea
+            autoFocus
+            value={pasted}
+            onChange={(e) => setPasted(e.target.value)}
+            placeholder="Paste the exported Reddit cookies (JSON or cookies.txt)…"
+            spellCheck={false}
+            autoComplete="off"
+            className="w-full h-20 rounded-md border border-input bg-background px-2 py-1.5 text-[11px] font-mono resize-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          />
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => { setPasting(false); setPasted(''); }}>Cancel</Button>
+            <Button size="sm" className="h-7 text-xs" disabled={!pasted.trim() || busy} onClick={() => handleSave(pasted)}>
+              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Save login'}
+            </Button>
+          </div>
+        </div>
+      )}
+      {showHelp && (
+        <div className="text-[11px] text-muted-foreground space-y-1">
+          <ol className="list-decimal pl-4 space-y-0.5">
+            <li>In your browser, sign in on reddit.com.</li>
+            <li>Install a cookie export extension, e.g. “Cookie-Editor” or “Get cookies.txt LOCALLY”. On Android, use Firefox: it runs Cookie-Editor too.</li>
+            <li>On reddit.com, export the cookies: Cookie-Editor's <span className="text-foreground">Export → JSON</span> copies them, then click <span className="text-foreground">Paste</span> here. Or save them to a file and click <span className="text-foreground">Sign in…</span>.</li>
+            <li>They're checked with Reddit, then kept privately on the server. An exported file is a login to your account: delete it afterwards.</li>
+          </ol>
+          <p>
+            On a computer you can skip the extension: <span className="font-mono text-foreground">scripts/reddit_login.py</span> reads
+            the login straight from Firefox (or Chrome on Mac/Linux) and sends it here. See the README.
+          </p>
+        </div>
+      )}
+    </div>
+  );
 }
 
 // ── Reddit profile job ────────────────────────────────────────────
@@ -616,6 +742,7 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
                   />
                   Put them in a folder named after the user
                 </label>
+                <RedditLoginControl />
               </div>
             ) : (
               <p className="text-[11px] text-muted-foreground -mt-1">

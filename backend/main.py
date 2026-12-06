@@ -1367,6 +1367,33 @@ def upload_from_url(req: UrlUploadRequest):
     return job.to_dict()
 
 
+# ── Reddit login (cookies from the user's browser) ─────────────────
+
+@app.get("/api/reddit/login")
+def reddit_login_status():
+    """Whether Reddit cookies are saved (never returns the cookies themselves)."""
+    return uploads.reddit_login_status()
+
+
+@app.post("/api/reddit/login")
+async def reddit_login_save(request: Request):
+    """Save cookies exported from a browser signed in to Reddit. Body: the export as text
+    (Netscape cookies.txt or a JSON list). Checked with Reddit before it's kept."""
+    body = await request.body()
+    if len(body) > 1_000_000:
+        raise HTTPException(status_code=400, detail="That file is too big to be a cookies export")
+    try:
+        return await run_in_threadpool(uploads.save_reddit_cookies, body.decode("utf-8", errors="replace"))
+    except uploads.UploadError as e:
+        _bad_request(e)
+
+
+@app.delete("/api/reddit/login")
+def reddit_login_remove():
+    uploads.remove_reddit_cookies()
+    return uploads.reddit_login_status()
+
+
 @app.get("/api/upload/jobs")
 def list_upload_jobs():
     return {"items": [j.to_dict() for j in download_manager.list_jobs()]}
