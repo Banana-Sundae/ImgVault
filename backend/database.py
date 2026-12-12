@@ -42,7 +42,9 @@ def init_db():
             file_hash TEXT,
             phash TEXT,
             indexed_at TEXT DEFAULT (datetime('now')),
-            file_modified_at TEXT
+            file_modified_at TEXT,
+            file_mtime_ns INTEGER,
+            file_inode INTEGER
         );
 
         CREATE INDEX IF NOT EXISTS idx_photos_folder ON photos(folder);
@@ -82,7 +84,10 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_trash_deleted_at ON trash(deleted_at);
     """)
     # Add columns if missing (migration for existing DBs)
-    for col, col_type in [("duration", "REAL"), ("phash", "TEXT"), ("country", "TEXT"), ("city", "TEXT")]:
+    # file_mtime_ns / file_inode let the incremental scan skip unchanged files with a
+    # stat() alone. Rows indexed before they existed are filled in by the next scan.
+    for col, col_type in [("duration", "REAL"), ("phash", "TEXT"), ("country", "TEXT"), ("city", "TEXT"),
+                          ("file_mtime_ns", "INTEGER"), ("file_inode", "INTEGER")]:
         try:
             conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {col_type}")
         except Exception:
@@ -157,25 +162,35 @@ _UPSERT_SQL = """
     INSERT INTO photos (id, filename, path, folder, type, width, height,
         file_size, duration, date_taken, location, camera, lens, iso, aperture,
         shutter_speed, gps_lat, gps_lng, thumbnail_path, file_hash, phash,
-        country, city, file_modified_at)
+        country, city, file_modified_at, file_mtime_ns, file_inode)
     VALUES (:id, :filename, :path, :folder, :type, :width, :height,
         :file_size, :duration, :date_taken, :location, :camera, :lens, :iso, :aperture,
         :shutter_speed, :gps_lat, :gps_lng, :thumbnail_path, :file_hash, :phash,
-        :country, :city, :file_modified_at)
+        :country, :city, :file_modified_at, :file_mtime_ns, :file_inode)
     ON CONFLICT(path) DO UPDATE SET
         filename=:filename, folder=:folder, type=:type, width=:width, height=:height,
         file_size=:file_size, duration=:duration, date_taken=:date_taken, location=:location, camera=:camera,
         lens=:lens, iso=:iso, aperture=:aperture, shutter_speed=:shutter_speed,
         gps_lat=:gps_lat, gps_lng=:gps_lng, thumbnail_path=:thumbnail_path,
         file_hash=:file_hash, phash=:phash, country=:country, city=:city,
-        file_modified_at=:file_modified_at,
+        file_modified_at=:file_modified_at, file_mtime_ns=:file_mtime_ns, file_inode=:file_inode,
         indexed_at=datetime('now')
 """
+
+# Columns callers may leave out (e.g. a row rebuilt from the trash table).
+_UPSERT_OPTIONAL = ("file_mtime_ns", "file_inode")
+
+
+def _upsert_params(photo: dict) -> dict:
+    params = dict(photo)
+    for key in _UPSERT_OPTIONAL:
+        params.setdefault(key, None)
+    return params
 
 
 def upsert_photo(photo: dict):
     conn = get_db()
-    conn.execute(_UPSERT_SQL, photo)
+    conn.execute(_UPSERT_SQL, _upsert_params(photo))
     conn.commit()
     conn.close()
 
@@ -185,7 +200,7 @@ def upsert_photos_batch(photos: list[dict]):
     if not photos:
         return
     conn = get_db()
-    conn.executemany(_UPSERT_SQL, photos)
+    conn.executemany(_UPSERT_SQL, [_upsert_params(p) for p in photos])
     conn.commit()
     conn.close()
 
@@ -382,6 +397,33 @@ def get_indexed_hashes() -> dict[str, tuple[Optional[str], Optional[str]]]:
         return {row["path"]: (row["file_hash"], row["phash"]) for row in rows}
     finally:
         conn.close()
+
+
+def get_indexed_file_state() -> dict[str, dict]:
+    """Return {path: {...}} with what the incremental scan needs to decide whether a file changed."""
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT path, file_hash, phash, thumbnail_path, file_size, file_modified_at, file_mtime_ns, file_inode "
+            "FROM photos"
+        ).fetchall()
+        return {row["path"]: dict(row) for row in rows}
+    finally:
+        conn.close()
+
+
+def update_file_stat_batch(entries: list[dict]):
+    """Record size/mtime/inode for files whose content is unchanged (no other columns touched)."""
+    if not entries:
+        return
+    conn = get_db()
+    conn.executemany(
+        "UPDATE photos SET file_size=:file_size, file_mtime_ns=:file_mtime_ns, file_inode=:file_inode "
+        "WHERE path=:path",
+        entries,
+    )
+    conn.commit()
+    conn.close()
 
 
 def get_paths_by_size(size: int) -> list[str]:
