@@ -15,6 +15,7 @@ Runs are kept light for a server with spinning disks:
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 import uuid
@@ -51,35 +52,50 @@ class RedditScheduler:
         self._manager = manager
         self._is_busy = is_busy                 # True while a library scan is running
         self._wake = threading.Event()
+        self._stop = threading.Event()
         self._lock = threading.Lock()
         self._running: Optional[tuple[str, uploads.DownloadJob]] = None   # (subscription id, job)
         self._forced: set[str] = set()          # "Run now" requests: don't wait for the scan
         self._last_finished = 0.0
+        self._startup_until = 0.0
         self._thread: Optional[threading.Thread] = None
 
     # ── lifecycle ──
 
     def start(self) -> None:
-        if self._thread:
+        if self._thread and self._thread.is_alive():
             return
+        self._stop.clear()
+        self._wake.clear()
+        now = time.time()
+        self._startup_until = now + STARTUP_DELAY_SECONDS
         # A run that was going when the server stopped never recorded its result
         for sub in db.list_reddit_subscriptions():
             if sub.get("last_status") == "running":
                 db.update_reddit_subscription(
                     sub["id"], last_status="interrupted", last_error="The server restarted during the run",
-                    next_run_at=time.time() + STARTUP_DELAY_SECONDS + RETRY_INTERRUPTED_SECONDS,
+                    next_run_at=now + STARTUP_DELAY_SECONDS + RETRY_INTERRUPTED_SECONDS,
                 )
         self._thread = threading.Thread(target=self._loop, name="reddit-schedule", daemon=True)
         self._thread.start()
 
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop.set()
+        self._wake.set()
+        t = self._thread
+        if t and t.is_alive():
+            t.join(timeout=timeout)
+        self._thread = None
+
     def _loop(self) -> None:
-        self._wake.wait(STARTUP_DELAY_SECONDS)
-        while True:
+        while not self._stop.is_set():
             self._wake.clear()
             try:
                 self.tick()
             except Exception:
                 logger.exception("Reddit schedule check failed")
+            if self._stop.is_set():
+                break
             # Look again soon while a run is going, to record it and move on to the next folder
             self._wake.wait(5 if self._running else POLL_SECONDS)
 
@@ -99,7 +115,11 @@ class RedditScheduler:
                 return
             forced = [s for s in due if s["id"] in self._forced]
             if not forced:
-                if self._is_busy() or now - self._last_finished < PAUSE_BETWEEN_RUNS:
+                if (
+                    now < self._startup_until
+                    or self._is_busy()
+                    or now - self._last_finished < PAUSE_BETWEEN_RUNS
+                ):
                     return
             sub = (forced or sorted(due, key=lambda s: s["next_run_at"] or 0))[0]
             self._forced.discard(sub["id"])
@@ -115,7 +135,7 @@ class RedditScheduler:
     def _start_run(self, sub: dict, now: float) -> None:
         interval = FREQUENCIES.get(sub["frequency"], FREQUENCIES["daily"])
         if sub["last_success_at"]:
-            max_age = (now - sub["last_success_at"]) / 86400 + OVERLAP_DAYS
+            max_age = max(float(OVERLAP_DAYS), (now - sub["last_success_at"]) / 86400 + OVERLAP_DAYS)
         else:
             max_age = sub["initial_max_age_days"]    # first run: what the user chose (None = all posts)
         try:
@@ -124,7 +144,7 @@ class RedditScheduler:
                 media_type=sub["media_type"], subscription_id=sub["id"],
             )
         except uploads.UploadError as e:
-            busy = "already being downloaded" in str(e)
+            busy = isinstance(e, uploads.FolderBusyError)
             db.update_reddit_subscription(
                 sub["id"], last_run_at=now, last_status="skipped" if busy else "error", last_error=str(e),
                 next_run_at=now + (RETRY_BUSY_SECONDS if busy else interval),
@@ -163,7 +183,13 @@ class RedditScheduler:
     # ── API ──
 
     def to_dict(self, sub: dict) -> dict:
-        job = self.running_job(sub["id"])
+        with self._lock:
+            job = (
+                self._running[1]
+                if self._running and self._running[0] == sub["id"] and not self._running[1].finished
+                else None
+            )
+            queued = sub["id"] in self._forced
         return {
             "id": sub["id"],
             "folder": sub["folder"],
@@ -176,8 +202,7 @@ class RedditScheduler:
             "nextRunAt": _iso(sub["next_run_at"]) if sub["enabled"] else None,
             "lastRunAt": _iso(sub["last_run_at"]),
             "lastSuccessAt": _iso(sub["last_success_at"]),
-            "lastStatus": "running" if job else (
-                "queued" if sub["id"] in self._forced else sub["last_status"]),
+            "lastStatus": "running" if job else ("queued" if queued else sub["last_status"]),
             "lastError": sub["last_error"],
             "lastFiles": sub["last_files"],
             "jobId": job.id if job else None,
@@ -209,14 +234,19 @@ class RedditScheduler:
         if existing:
             raise ScheduleError(f"“{rel or 'Root'}” is already linked to u/{existing['reddit_user']}")
         now = time.time()
-        sub = db.create_reddit_subscription({
-            "id": uuid.uuid4().hex[:12], "folder": rel, "reddit_user": user, "frequency": frequency,
-            "media_type": media_type, "initial_max_age_days": initial_max_age_days, "enabled": 1,
-            "created_at": now, "next_run_at": now + FREQUENCIES[frequency],
-        })
+        try:
+            sub = db.create_reddit_subscription({
+                "id": uuid.uuid4().hex[:12], "folder": rel, "reddit_user": user, "frequency": frequency,
+                "media_type": media_type, "initial_max_age_days": initial_max_age_days, "enabled": 1,
+                "created_at": now, "next_run_at": now + FREQUENCIES[frequency],
+            })
+        except sqlite3.IntegrityError:
+            existing = db.get_reddit_subscription_by_folder(rel)
+            owner = f"u/{existing['reddit_user']}" if existing else "another user"
+            raise ScheduleError(f"“{rel or 'Root'}” is already linked to {owner}")
         logger.info(f"Linked {rel or 'Root'} to u/{user} ({frequency})")
         if run_now:
-            self.run_now(sub["id"])
+            return self.run_now(sub["id"])
         return self.to_dict(sub)
 
     def update(self, sub_id: str, frequency: Optional[str] = None, enabled: Optional[bool] = None,
@@ -239,7 +269,10 @@ class RedditScheduler:
         if enabled is False:
             with self._lock:
                 self._forced.discard(sub_id)
-        return self.to_dict(db.update_reddit_subscription(sub_id, **fields))
+        updated = db.update_reddit_subscription(sub_id, **fields)
+        if enabled is True or "frequency" in fields:
+            self._wake.set()
+        return self.to_dict(updated)
 
     def delete(self, sub_id: str) -> bool:
         with self._lock:

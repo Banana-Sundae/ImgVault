@@ -45,6 +45,10 @@ class UploadError(ValueError):
     """A request the user can fix (bad folder, unsupported file, ...)."""
 
 
+class FolderBusyError(UploadError):
+    """A Reddit profile is already being downloaded into the target folder."""
+
+
 def _reject_local_host(hostname: str) -> None:
     """Block loopback/link-local/unspecified hosts to prevent SSRF against local services."""
     host = (hostname or "").strip().lower().rstrip(".")
@@ -436,7 +440,7 @@ class DownloadManager:
                 j.kind == "reddit" and j.folder_abs == job.folder_abs and not j.finished
                 for j in self._jobs.values()
             ):
-                raise UploadError("A Reddit profile is already being downloaded into that folder")
+                raise FolderBusyError("A Reddit profile is already being downloaded into that folder")
             self._jobs[job.id] = job
         self._pool.submit(self._run, job)
         return job

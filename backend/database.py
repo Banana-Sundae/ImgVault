@@ -1027,36 +1027,44 @@ _SUB_COLUMNS = {"reddit_user", "frequency", "media_type", "initial_max_age_days"
 
 def list_reddit_subscriptions() -> list[dict]:
     conn = get_db()
-    rows = conn.execute("SELECT * FROM reddit_subscriptions ORDER BY folder COLLATE NOCASE").fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    try:
+        rows = conn.execute("SELECT * FROM reddit_subscriptions ORDER BY folder COLLATE NOCASE").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
 
 
 def get_reddit_subscription(sub_id: str) -> Optional[dict]:
     conn = get_db()
-    row = conn.execute("SELECT * FROM reddit_subscriptions WHERE id = ?", (sub_id,)).fetchone()
-    conn.close()
-    return dict(row) if row else None
+    try:
+        row = conn.execute("SELECT * FROM reddit_subscriptions WHERE id = ?", (sub_id,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
 
 
 def get_reddit_subscription_by_folder(folder: str) -> Optional[dict]:
     conn = get_db()
-    row = conn.execute("SELECT * FROM reddit_subscriptions WHERE folder = ?", (folder,)).fetchone()
-    conn.close()
-    return dict(row) if row else None
+    try:
+        row = conn.execute("SELECT * FROM reddit_subscriptions WHERE folder = ?", (folder,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
 
 
 def create_reddit_subscription(sub: dict) -> dict:
     conn = get_db()
-    conn.execute(
-        """INSERT INTO reddit_subscriptions
-           (id, folder, reddit_user, frequency, media_type, initial_max_age_days, enabled, created_at, next_run_at)
-           VALUES (:id, :folder, :reddit_user, :frequency, :media_type, :initial_max_age_days, :enabled,
-                   :created_at, :next_run_at)""",
-        sub,
-    )
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute(
+            """INSERT INTO reddit_subscriptions
+               (id, folder, reddit_user, frequency, media_type, initial_max_age_days, enabled, created_at, next_run_at)
+               VALUES (:id, :folder, :reddit_user, :frequency, :media_type, :initial_max_age_days, :enabled,
+                       :created_at, :next_run_at)""",
+            sub,
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return get_reddit_subscription(sub["id"])
 
 
@@ -1064,16 +1072,20 @@ def update_reddit_subscription(sub_id: str, **fields) -> Optional[dict]:
     fields = {k: v for k, v in fields.items() if k in _SUB_COLUMNS}
     if fields:
         conn = get_db()
-        assignments = ", ".join(f"{k} = :{k}" for k in fields)
-        conn.execute(f"UPDATE reddit_subscriptions SET {assignments} WHERE id = :id", {**fields, "id": sub_id})
-        conn.commit()
-        conn.close()
+        try:
+            assignments = ", ".join(f"{k} = :{k}" for k in fields)
+            conn.execute(f"UPDATE reddit_subscriptions SET {assignments} WHERE id = :id", {**fields, "id": sub_id})
+            conn.commit()
+        finally:
+            conn.close()
     return get_reddit_subscription(sub_id)
 
 
 def delete_reddit_subscription(sub_id: str) -> bool:
     conn = get_db()
-    cur = conn.execute("DELETE FROM reddit_subscriptions WHERE id = ?", (sub_id,))
-    conn.commit()
-    conn.close()
-    return cur.rowcount > 0
+    try:
+        cur = conn.execute("DELETE FROM reddit_subscriptions WHERE id = ?", (sub_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()

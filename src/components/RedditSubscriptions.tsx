@@ -63,7 +63,7 @@ export default function RedditSubscriptions() {
   const [subs, setSubs] = useState<RedditSubscription[] | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [adding, setAdding] = useState(false);
-  const [pending, setPending] = useState<string | null>(null);   // id of the row being changed
+  const [pendingIds, setPendingIds] = useState<Set<string>>(() => new Set());
 
   const refresh = useCallback(async () => {
     try {
@@ -88,13 +88,17 @@ export default function RedditSubscriptions() {
     setSubs((prev) => (prev ?? []).map((s) => (s.id === next.id ? next : s)));
 
   const act = async (id: string, fn: () => Promise<void>) => {
-    setPending(id);
+    setPendingIds((prev) => new Set(prev).add(id));
     try {
       await fn();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Something went wrong');
     } finally {
-      setPending(null);
+      setPendingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
     }
   };
 
@@ -135,7 +139,7 @@ export default function RedditSubscriptions() {
           <p className="p-3 text-xs text-muted-foreground">No folders are linked yet.</p>
         )}
         {subs?.map((s) => {
-          const busy = pending === s.id;
+          const busy = pendingIds.has(s.id);
           const running = s.lastStatus === 'running' || s.lastStatus === 'queued';
           return (
             <div key={s.id} className="p-3 space-y-2">
@@ -206,6 +210,7 @@ export default function RedditSubscriptions() {
                   onClick={() => act(s.id, async () => {
                     await deleteRedditSubscription(s.id);
                     setSubs((prev) => (prev ?? []).filter((x) => x.id !== s.id));
+                    toast.success(`Unlinked “${folderLabel(s.folder)}”`);
                   })}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -233,6 +238,11 @@ function AddForm({ onCancel, onAdded }: { onCancel: () => void; onAdded: (sub: R
   useEffect(() => { fetchLibraryFolders().then(setFolders).catch(() => setFolders([])); }, []);
 
   const name = user.trim().replace(/^.*reddit\.com\/(?:u|user)\//i, '').replace(/^\/?u\//i, '').split(/[/?#]/)[0];
+  const targetPreview = name
+    ? (folder && folder.split('/').pop()?.toLowerCase() === name.toLowerCase()
+      ? folder
+      : (folder ? `${folder}/${name}` : name))
+    : '';
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -278,7 +288,7 @@ function AddForm({ onCancel, onAdded }: { onCancel: () => void; onAdded: (sub: R
       <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer select-none">
         <input type="checkbox" checked={userSubfolder} onChange={(e) => setUserSubfolder(e.target.checked)} />
         Save into a folder named after the user
-        {userSubfolder && name && <span className="text-muted-foreground truncate">({folderLabel(folder ? `${folder}/${name}` : name)})</span>}
+        {userSubfolder && targetPreview && <span className="text-muted-foreground truncate">({folderLabel(targetPreview)})</span>}
       </label>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
         <label className="space-y-1">

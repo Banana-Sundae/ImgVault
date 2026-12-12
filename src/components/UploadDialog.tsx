@@ -659,6 +659,7 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
         description: 'Change or stop it in Settings → Reddit auto-downloads.',
       });
       setUrl('');
+      setRedditSchedule('off');
       setRedditPromptOpen(false);
       refreshJobs();
     } catch (e) {

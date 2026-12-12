@@ -360,7 +360,7 @@ async def lifespan(app: FastAPI):
     _start_indexer_thread()
     reddit_scheduler.start()
     yield
-    # Shutdown: nothing needed
+    reddit_scheduler.stop()
 
 
 app = FastAPI(title="SnapVault API", version="1.0.0", lifespan=lifespan)
