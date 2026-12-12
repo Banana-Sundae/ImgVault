@@ -82,6 +82,107 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".wmv", ".f
 ALL_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 
 
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    try:
+        return max(minimum, int(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+# ── Scan tuning (environment) ─────────────────────────────────────
+# Parallel reads on one spinning disk make it seek constantly, so the default is a
+# single worker; raise it for SSD/NVMe libraries.
+INDEX_THREADS = _env_int("INDEX_THREADS", 1, minimum=1)
+# Run the indexer at nice 19 and in the idle I/O class so the app and the rest of the server come first.
+INDEX_LOW_PRIORITY = _env_bool("INDEX_LOW_PRIORITY", True)
+# Run an incremental scan when the container starts.
+INDEX_ON_STARTUP = _env_bool("INDEX_ON_STARTUP", True)
+# Run an incremental scan every N hours (0 = never; use the Settings buttons instead).
+INDEX_INTERVAL_HOURS = _env_int("INDEX_INTERVAL_HOURS", 0)
+# Also treat a changed inode as a changed file. Off by default: on FUSE shares such as
+# Unraid's /mnt/user, inode numbers are not kept across restarts.
+INDEX_CHECK_INODE = _env_bool("INDEX_CHECK_INODE", False)
+
+
+def legacy_modified_at(mtime: float) -> str:
+    """The file_modified_at string the indexer has always stored (local time, ISO format)."""
+    return datetime.fromtimestamp(mtime).isoformat()
+
+
+def stat_unchanged(entry: Optional[dict], st: os.stat_result, check_inode: bool = INDEX_CHECK_INODE) -> bool:
+    """Compare a stat() result with what the DB holds for the file.
+
+    Returns True when size and mtime (and inode, if enabled) match so the file
+    need not be opened, or False otherwise.
+    """
+    if not entry:
+        return False
+    if entry.get("file_size") != st.st_size:
+        return False
+    stored_ns = entry.get("file_mtime_ns")
+    if stored_ns is None:
+        # Rows indexed before file_mtime_ns existed: the old ISO timestamp is
+        # derived from the same mtime, so an exact match is just as good.
+        return entry.get("file_modified_at") == legacy_modified_at(st.st_mtime)
+    if stored_ns != st.st_mtime_ns:
+        return False
+    if check_inode and entry.get("file_inode") is not None and entry["file_inode"] != st.st_ino:
+        return False
+    return True
+
+
+_IOPRIO_SET = {"x86_64": 251, "amd64": 251, "i386": 289, "i686": 289,
+               "aarch64": 30, "arm64": 30, "armv7l": 314, "armv6l": 314}
+
+
+def lower_io_priority() -> bool:
+    """Put the calling thread at nice 19 and in the idle I/O class (like `ionice -c3`).
+
+    Linux applies both per thread, and threads or processes (ffmpeg) it starts inherit
+    them. Returns True if the I/O class was changed. The idle class only takes effect
+    with the BFQ (or old CFQ) disk scheduler; nice still helps either way.
+    """
+    import sys
+    import platform
+    import threading
+    if not sys.platform.startswith("linux"):
+        return False
+    tid = threading.get_native_id()
+    try:
+        os.setpriority(os.PRIO_PROCESS, tid, 19)
+    except (OSError, AttributeError):
+        pass
+    nr = _IOPRIO_SET.get(platform.machine().lower())
+    if nr is None:
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+        IOPRIO_WHO_PROCESS, IOPRIO_CLASS_IDLE, IOPRIO_CLASS_SHIFT = 1, 3, 13
+        rc = libc.syscall(
+            ctypes.c_long(nr),
+            ctypes.c_long(IOPRIO_WHO_PROCESS),
+            ctypes.c_long(tid),
+            ctypes.c_long(IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT),
+        )
+        if rc != 0:
+            err = ctypes.get_errno()
+            logger.debug("ioprio_set failed (errno=%d: %s)", err, os.strerror(err) if err else "unknown")
+            return False
+        return True
+    except Exception as e:
+        logger.debug("ioprio_set failed: %s", e)
+        return False
+
+
 def file_hash(filepath: str, chunk_size: int = 65536) -> str:
     """Content MD5 hash so exact duplicates match regardless of mtime."""
     h = hashlib.md5()

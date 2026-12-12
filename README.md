@@ -177,6 +177,11 @@ All configuration is done via environment variables:
 | `REDDIT_USERNAME` / `REDDIT_PASSWORD` | – | Optional, with the above: see NSFW posts as your account does |
 | `IMGVAULT_IDLE_MINUTES` | `30` | Sign-in ends after this long without using the app |
 | `IMGVAULT_REMEMBER_DAYS` | `30` | The same, when "Keep me signed in" is ticked |
+| `INDEX_THREADS` | `1` | Files the indexer processes at the same time. Keep 1 for a library on spinning disks (parallel reads make the drive seek); raise it for SSD/NVMe |
+| `INDEX_LOW_PRIORITY` | `1` | Run the indexer at nice 19 and idle I/O priority (like `ionice -c3`) so the app and the server come first. `0` turns it off |
+| `INDEX_ON_STARTUP` | `1` | Run an incremental scan when the container starts. `0` turns it off; use Settings → Quick Scan, or `INDEX_INTERVAL_HOURS` |
+| `INDEX_INTERVAL_HOURS` | `0` | Run an incremental scan every N hours (`0` = never) |
+| `INDEX_CHECK_INODE` | `0` | Also treat a changed inode number as a changed file. Off by default because Unraid's `/mnt/user` share doesn't keep inode numbers across restarts |
 
 ### Login
 
@@ -356,8 +361,8 @@ All endpoints are prefixed with `/api/`.
 ### Indexing Pipeline
 
 1. **File Discovery** — Recursively scans `PHOTOS_DIR` for supported media files
-2. **Change Detection** — Compares file hash (size + mtime + first 8KB) against stored hashes; skips unchanged files. Quick mode skips hashing entirely and only processes paths not yet in the database
-3. **Parallel Processing** — Multithreaded worker pool extracts metadata and generates thumbnails concurrently
+2. **Change Detection** — The incremental scan (at startup and on a schedule) only `stat()`s each file and skips it when its size and mtime match the database, so an unchanged library is rescanned in seconds without reading any file. New or changed files are opened and hashed; a file whose content hash is unchanged (e.g. only touched) just has its new mtime recorded. Quick mode skips even that and only processes paths not yet in the database; Full Reindex reprocesses everything
+3. **Worker Pool** — `INDEX_THREADS` workers (default 1) extract metadata and generate thumbnails at low CPU and I/O priority
 4. **Metadata Extraction** — EXIF data via `exifread` (JPEG/TIFF) or Pillow (HEIC/PNG/WebP)
 5. **Thumbnail Generation** — WebP thumbnails at 400×400 max using Pillow (images) or ffmpeg 1-second frame extraction (videos)
 6. **Perceptual Hashing** — Computes pHash via `imagehash` for content-based similarity detection
