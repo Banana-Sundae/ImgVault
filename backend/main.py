@@ -20,7 +20,8 @@ import reddit_schedule
 
 from database import (
     init_db, upsert_photo, upsert_photos_batch, search_photos, get_folder_tree, get_photo_by_id,
-    get_stats, remove_missing_photos, get_indexed_hashes, get_indexed_paths, remove_photos_by_paths,
+    get_stats, remove_missing_photos, get_indexed_file_state, get_indexed_paths, remove_photos_by_paths,
+    update_file_stat_batch,
     get_map_photos, get_map_clusters, get_map_countries, get_map_cities,
     get_duplicate_photos, delete_photos_by_ids, get_paths_by_size,
     add_to_trash, get_trash_items, get_trash_item_by_id, remove_from_trash, purge_expired_trash,
@@ -29,7 +30,11 @@ from database import (
     add_photos_to_album, remove_photos_from_album, get_album_photos, get_recent_photos,
     get_setting, set_setting, get_all_settings,
 )
-from indexer import PHOTOS_DIR, THUMB_DIR, ALL_EXTENSIONS, generate_thumbnail, generate_video_thumbnail
+from indexer import (
+    PHOTOS_DIR, THUMB_DIR, ALL_EXTENSIONS, generate_thumbnail, generate_video_thumbnail,
+    INDEX_THREADS, INDEX_LOW_PRIORITY, INDEX_ON_STARTUP, INDEX_INTERVAL_HOURS,
+    legacy_modified_at, stat_unchanged, lower_io_priority,
+)
 
 logger = logging.getLogger("snapvault")
 
@@ -63,28 +68,33 @@ NEEDS_TRANSCODE = {".mov", ".avi", ".mkv", ".wmv", ".flv", ".m4v"}
 NEEDS_IMAGE_CONVERT = {".heic", ".heif", ".tiff", ".tif", ".bmp", ".avif"}
 
 
-def get_current_media_paths() -> set[str]:
-    """Return all current media paths on disk relative to PHOTOS_DIR (skipping hidden dirs/files)."""
-    current_paths = set()
-    root_dir = os.path.realpath(PHOTOS_DIR)
-    for root, dirnames, files in os.walk(root_dir):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-        for filename in files:
-            if filename.startswith("."):
-                continue
-            if os.path.splitext(filename)[1].lower() in ALL_EXTENSIONS:
-                full_path = os.path.join(root, filename)
-                current_paths.add(os.path.relpath(full_path, root_dir))
-    return current_paths
-
-
 BATCH_SIZE = 50  # Commit every N photos
-WORKER_THREADS = 4  # Parallel file processing threads
+WORKER_THREADS = INDEX_THREADS  # Parallel file processing threads (INDEX_THREADS, default 1)
+
+
+def _thumbnail_ok(entry: dict) -> bool:
+    """False only when the DB names a thumbnail that is missing from disk (e.g. the cache was wiped)."""
+    thumb = entry.get("thumbnail_path")
+    return not thumb or os.path.exists(os.path.join(THUMB_DIR, thumb))
+
+
+def _stat_fields(st: os.stat_result) -> dict:
+    return {
+        "file_size": st.st_size,
+        "file_modified_at": legacy_modified_at(st.st_mtime),
+        "file_mtime_ns": st.st_mtime_ns,
+        "file_inode": st.st_ino,
+    }
 
 
 def _process_single_file(args):
-    """Process a single file: extract EXIF, thumbnail, pHash, geocode. Runs in thread pool."""
-    filepath_str, photos_dir, known_hashes, geocode_lang = args
+    """Process a single file: extract EXIF, thumbnail, pHash, geocode. Runs in thread pool.
+
+    `known` maps relative paths to their DB state (see get_indexed_file_state). Returns
+    None when nothing needs saving, {"_stat_only": True, ...} when the content hash is
+    unchanged and only size/mtime/inode need recording, or a full photo row.
+    """
+    filepath_str, photos_dir, known, geocode_lang = args
     # Re-use scan logic but for a single file
     from indexer import (
         file_hash, extract_exif, generate_thumbnail_and_phash,
@@ -111,19 +121,11 @@ def _process_single_file(args):
 
     photo_id = _hashlib.md5(rel_path.encode()).hexdigest()[:16]
 
-    # Check for existing thumbnail (webp or jpg) and existing phash
-    import os as _os
-    expected_webp = _os.path.join(THUMB_DIR, photo_id[:2], f"{photo_id}.webp")
-    expected_jpg = _os.path.join(THUMB_DIR, photo_id[:2], f"{photo_id}.jpg")
-    known_entry = known_hashes.get(rel_path)
-    if isinstance(known_entry, tuple):
-        known_fhash, known_phash = known_entry
-    else:
-        known_fhash, known_phash = known_entry, True
-    if known_fhash == fhash and known_phash and (
-        _os.path.exists(expected_webp) or _os.path.exists(expected_jpg)
-    ):
-        return None  # Skip unchanged
+    # Same content as indexed (e.g. only the mtime changed, or a row from before mtimes
+    # were stored): record the new stat so the next scan skips it without reading.
+    known_entry = known.get(rel_path)
+    if known_entry and known_entry.get("file_hash") == fhash and _thumbnail_ok(known_entry):
+        return {"_stat_only": True, "path": rel_path, **_stat_fields(file_stat)}
 
     folder = str(filepath.parent.relative_to(photos_path))
     if folder == ".":
@@ -190,7 +192,7 @@ def _process_single_file(args):
         "phash": phash,
         "country": geo.get("country"),
         "city": geo.get("city"),
-        "file_modified_at": _dt.fromtimestamp(file_stat.st_mtime).isoformat(),
+        **_stat_fields(file_stat),
     }
 
 
@@ -217,7 +219,8 @@ def run_indexer(force_full: bool = False, quick: bool = False):
     Modes:
       - force_full=True: reprocess every file from scratch (slow)
       - quick=True: only scan files whose path is not yet in the DB (fast — for new photos)
-      - default: incremental — hash-check every file and reprocess changed ones
+      - default: incremental — stat() every file and skip it when size and mtime match
+        the DB; only new or changed files are opened
     """
     with _indexing_lock:
         indexing_status["running"] = True
@@ -225,6 +228,10 @@ def run_indexer(force_full: bool = False, quick: bool = False):
         indexing_status["total"] = 0
     mode_label = "full" if force_full else ("quick" if quick else "incremental")
     logger.info(f"Starting {mode_label} index scan of {PHOTOS_DIR}...")
+    started = time.monotonic()
+    if INDEX_LOW_PRIORITY:
+        # Applies to this thread and everything it starts (workers, ffmpeg)
+        lower_io_priority()
 
     try:
         # Auto-purge expired trash items (>30 days)
@@ -239,21 +246,24 @@ def run_indexer(force_full: bool = False, quick: bool = False):
 
         # Load existing indexed data appropriate for the chosen mode
         if force_full:
-            known_hashes = {}
+            known = {}
             known_paths = set()
             logger.info("Running full reindex; all files will be reprocessed")
         elif quick:
-            known_hashes = {}  # not needed — we filter purely by path
+            known = {}  # not needed — we filter purely by path
             known_paths = get_indexed_paths()
             logger.info(f"Quick mode: {len(known_paths)} files already indexed; only new files will be processed")
         else:
-            known_hashes = get_indexed_hashes()
+            known = get_indexed_file_state()
             known_paths = set()
-            logger.info(f"Found {len(known_hashes)} already-indexed files in DB")
+            logger.info(f"Found {len(known)} already-indexed files in DB")
 
         # Collect file paths to process in a single walk (skipping hidden dirs/files)
         root_dir = os.path.realpath(PHOTOS_DIR)
         all_files = []
+        seen_paths = set()
+        unchanged = 0
+        stat_backfill = []  # unchanged rows from before mtimes were stored
         for dirpath, dirnames, files in os.walk(root_dir):
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
             for filename in files:
@@ -262,23 +272,44 @@ def run_indexer(force_full: bool = False, quick: bool = False):
                 if os.path.splitext(filename)[1].lower() not in ALL_EXTENSIONS:
                     continue
                 full_path = os.path.join(dirpath, filename)
+                rel = os.path.relpath(full_path, root_dir)
+                seen_paths.add(rel)
                 if quick:
-                    rel = os.path.relpath(full_path, root_dir)
                     if rel in known_paths:
                         continue
+                elif known:
+                    # Incremental: decide from stat() alone; never open an unchanged file
+                    entry = known.get(rel)
+                    if entry is not None:
+                        try:
+                            st = os.stat(full_path)
+                        except OSError:
+                            continue
+                        if stat_unchanged(entry, st) and _thumbnail_ok(entry):
+                            unchanged += 1
+                            if entry.get("file_mtime_ns") is None:
+                                stat_backfill.append({"path": rel, **_stat_fields(st)})
+                                if len(stat_backfill) >= 500:
+                                    update_file_stat_batch(stat_backfill)
+                                    stat_backfill = []
+                            continue
                 all_files.append(full_path)
+        update_file_stat_batch(stat_backfill)
 
         indexing_status["total"] = len(all_files)
+        if not force_full and not quick:
+            logger.info(f"{unchanged} files unchanged (size/mtime match), skipped without reading")
         logger.info(f"Processing {len(all_files)} files with {WORKER_THREADS} threads...")
 
         geocode_lang = get_setting("geocode_language", "en")
         count = 0
         skipped = 0
         batch = []
+        stat_batch = []
 
         with ThreadPoolExecutor(max_workers=WORKER_THREADS) as executor:
             futures = {
-                executor.submit(_process_single_file, (fp, root_dir, known_hashes, geocode_lang)): fp
+                executor.submit(_process_single_file, (fp, root_dir, known, geocode_lang)): fp
                 for fp in all_files
             }
 
@@ -291,7 +322,13 @@ def run_indexer(force_full: bool = False, quick: bool = False):
                     indexing_status["progress"] = count + skipped
                     continue
 
-                if result is None:
+                if result is None or result.get("_stat_only"):
+                    if result is not None:
+                        result.pop("_stat_only")
+                        stat_batch.append(result)
+                        if len(stat_batch) >= BATCH_SIZE:
+                            update_file_stat_batch(stat_batch)
+                            stat_batch = []
                     skipped += 1
                     indexing_status["progress"] = count + skipped
                     continue
@@ -310,10 +347,15 @@ def run_indexer(force_full: bool = False, quick: bool = False):
         # Flush remaining
         if batch:
             upsert_photos_batch(batch)
+        update_file_stat_batch(stat_batch)
 
-        # Clean up removed files. Walk the disk again: files uploaded while this scan
-        # was running are not in the earlier list and must not be dropped.
-        current_paths = get_current_media_paths()
+        # Clean up removed files. Rows not seen by the walk may belong to files uploaded
+        # or downloaded while this scan was running, so only drop those whose file is
+        # really gone (one stat() each, instead of walking the whole library again).
+        current_paths = seen_paths | {
+            p for p in get_indexed_paths() - seen_paths
+            if os.path.exists(os.path.join(root_dir, p))
+        }
         removed = remove_missing_photos(current_paths)
         if removed:
             for entry in removed:
@@ -321,7 +363,10 @@ def run_indexer(force_full: bool = False, quick: bool = False):
             logger.info(f"Removed {len(removed)} entries + files for deleted photos")
 
         indexing_status["last_run"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        logger.info(f"Indexing complete: {count} new/changed, {skipped} skipped")
+        logger.info(
+            f"Indexing complete in {time.monotonic() - started:.1f}s: {count} new/changed, "
+            f"{skipped + unchanged} unchanged/skipped"
+        )
 
     except Exception as e:
         logger.error(f"Indexing failed: {e}")
@@ -352,14 +397,30 @@ def purge_stale_photos(paths: list[str]) -> list[dict]:
     return removed
 
 
+def _scheduled_scans(hours: int, stop_event: threading.Event):
+    """Run an incremental scan every `hours` hours (INDEX_INTERVAL_HOURS)."""
+    while not stop_event.wait(hours * 3600):
+        if not _start_indexer_thread():
+            logger.info("Scheduled index scan skipped: a scan is already running")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: init DB and run initial index
     init_db()
     uploads.cleanup_stale_temp_files()
-    _start_indexer_thread()
+    if INDEX_ON_STARTUP:
+        _start_indexer_thread()
+    else:
+        logger.info("Startup index scan disabled (INDEX_ON_STARTUP=0); use Settings to rescan")
+    stop_event = threading.Event()
+    if INDEX_INTERVAL_HOURS > 0:
+        threading.Thread(
+            target=_scheduled_scans, args=(INDEX_INTERVAL_HOURS, stop_event), daemon=True
+        ).start()
     reddit_scheduler.start()
     yield
+    stop_event.set()
     reddit_scheduler.stop()
 
 

@@ -77,6 +77,11 @@ class FakeDownloadManager:
 @pytest.fixture(autouse=True)
 def fresh_env():
     photos = os.environ["PHOTOS_DIR"]
+    # This fixture deletes the database and the photos folder: never let it touch a real library
+    # (e.g. if run inside the container, where DB_PATH / PHOTOS_DIR point at /data)
+    tmp = os.path.realpath(tempfile.gettempdir())
+    for path in (db.DB_PATH, photos, uploads.PHOTOS_DIR):
+        assert os.path.realpath(path).startswith(tmp + os.sep), f"refusing to wipe non-temporary path {path}"
     shutil.rmtree(photos, ignore_errors=True)
     os.makedirs(photos, exist_ok=True)
     if os.path.exists(db.DB_PATH):
