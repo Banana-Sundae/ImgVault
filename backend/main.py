@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 import auth
 import uploads
 import reddit_dl
+import reddit_schedule
 
 from database import (
     init_db, upsert_photo, upsert_photos_batch, search_photos, get_folder_tree, get_photo_by_id,
@@ -417,8 +418,10 @@ async def lifespan(app: FastAPI):
         threading.Thread(
             target=_scheduled_scans, args=(INDEX_INTERVAL_HOURS, stop_event), daemon=True
         ).start()
+    reddit_scheduler.start()
     yield
     stop_event.set()
+    reddit_scheduler.stop()
 
 
 app = FastAPI(title="SnapVault API", version="1.0.0", lifespan=lifespan)
@@ -1413,6 +1416,10 @@ def _find_library_copy(abs_path: str) -> Optional[str]:
 download_manager = uploads.DownloadManager(
     on_file_ready=_index_uploaded_file, find_library_copy=_find_library_copy,
 )
+# Folders linked to a Reddit profile and refreshed on a schedule; never while a scan runs
+reddit_scheduler = reddit_schedule.RedditScheduler(
+    download_manager, is_busy=lambda: bool(indexing_status["running"]),
+)
 
 
 def _bad_request(e: Exception):
@@ -1555,6 +1562,70 @@ async def reddit_login_save(request: Request):
 def reddit_login_remove():
     uploads.remove_reddit_cookies()
     return uploads.reddit_login_status()
+
+
+# ── Folders kept in sync with a Reddit profile ─────────────────────
+
+class RedditSubscriptionCreate(BaseModel):
+    user: str                          # username, u/name or profile link
+    folder: Optional[str] = None       # "" / null = top level
+    user_subfolder: bool = True        # save into a subfolder named after the user
+    frequency: str = "daily"           # 6h | daily | weekly
+    media_type: str = "all"            # all | videos | images
+    initial_max_age_days: Optional[int] = None   # first run only: posts from the last N days (None = all)
+    run_now: bool = True
+
+
+class RedditSubscriptionUpdate(BaseModel):
+    frequency: Optional[str] = None
+    enabled: Optional[bool] = None
+    media_type: Optional[str] = None
+
+
+@app.get("/api/reddit/subscriptions")
+def list_reddit_subscriptions():
+    return {"items": reddit_scheduler.list()}
+
+
+@app.post("/api/reddit/subscriptions")
+def create_reddit_subscription(req: RedditSubscriptionCreate):
+    """Link a folder to a Reddit user; their new posts are downloaded into it on a schedule."""
+    try:
+        return reddit_scheduler.create(
+            req.user, req.folder, req.user_subfolder, req.frequency, req.media_type,
+            req.initial_max_age_days, req.run_now,
+        )
+    except reddit_schedule.ScheduleError as e:
+        _bad_request(e)
+
+
+@app.patch("/api/reddit/subscriptions/{sub_id}")
+def update_reddit_subscription(sub_id: str, req: RedditSubscriptionUpdate):
+    try:
+        return reddit_scheduler.update(sub_id, req.frequency, req.enabled, req.media_type)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Not found")
+    except reddit_schedule.ScheduleError as e:
+        _bad_request(e)
+
+
+@app.delete("/api/reddit/subscriptions/{sub_id}")
+def delete_reddit_subscription(sub_id: str):
+    """Unlink the folder. Files already downloaded stay in the library."""
+    if not reddit_scheduler.delete(sub_id):
+        raise HTTPException(status_code=404, detail="Not found")
+    return {"ok": True}
+
+
+@app.post("/api/reddit/subscriptions/{sub_id}/run")
+def run_reddit_subscription(sub_id: str):
+    """Check for new posts now instead of waiting for the schedule."""
+    try:
+        return reddit_scheduler.run_now(sub_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Not found")
+    except reddit_schedule.ScheduleError as e:
+        _bad_request(e)
 
 
 @app.get("/api/upload/jobs")

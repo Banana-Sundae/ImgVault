@@ -45,6 +45,10 @@ class UploadError(ValueError):
     """A request the user can fix (bad folder, unsupported file, ...)."""
 
 
+class FolderBusyError(UploadError):
+    """A Reddit profile is already being downloaded into the target folder."""
+
+
 def _reject_local_host(hostname: str) -> None:
     """Block loopback/link-local/unspecified hosts to prevent SSRF against local services."""
     host = (hostname or "").strip().lower().rstrip(".")
@@ -313,10 +317,13 @@ class DownloadJob:
         folder_abs: str,
         folder_rel: str,
         reddit_user: Optional[str] = None,
-        max_age_days: Optional[int] = None,
+        max_age_days: Optional[float] = None,
         media_type: str = "all",
+        subscription_id: Optional[str] = None,
     ):
         self.id = uuid.uuid4().hex[:12]
+        # Set when the job was started by a folder's Reddit schedule rather than by hand
+        self.subscription_id = subscription_id
         self.url = url
         self.kind = "reddit" if reddit_user else "link"
         self.reddit_user = reddit_user
@@ -354,6 +361,7 @@ class DownloadJob:
                 "current": self.reddit.current if self.reddit else None,
                 "maxAgeDays": self.max_age_days,
                 "mediaType": self.media_type,
+                "scheduled": bool(self.subscription_id),
             }
         return {
             "id": self.id,
@@ -407,28 +415,38 @@ class DownloadManager:
         if max_age_days is not None and (max_age_days < 1 or max_age_days > 36500):
             raise UploadError("Recent days filter must be between 1 and 36500")
         reddit_user = reddit_dl.profile_user_from_url(url)
-        if reddit_user and user_subfolder:
-            folder_abs, folder_rel = self._reddit_folder(folder, reddit_user)
-        else:
-            folder_abs, folder_rel = resolve_folder(folder)
-        job = DownloadJob(
-            url, folder_abs, folder_rel, reddit_user,
-            max_age_days=max_age_days if reddit_user else None,
-            media_type=media_type if reddit_user else "all",
-        )
+        if reddit_user:
+            folder_abs, folder_rel = (self.reddit_folder(folder, reddit_user) if user_subfolder
+                                      else resolve_folder(folder))
+            return self._submit(DownloadJob(url, folder_abs, folder_rel, reddit_user,
+                                            max_age_days=max_age_days, media_type=media_type))
+        folder_abs, folder_rel = resolve_folder(folder)
+        return self._submit(DownloadJob(url, folder_abs, folder_rel))
+
+    def start_reddit(self, user: str, folder: str, max_age_days: Optional[float] = None,
+                     media_type: str = "all", subscription_id: Optional[str] = None) -> DownloadJob:
+        """Download a Reddit user's posts straight into an existing library folder (used by
+        the per-folder schedules). Shows up in the jobs list like any other download."""
+        folder_abs, folder_rel = resolve_folder(folder)
+        return self._submit(DownloadJob(
+            f"https://www.reddit.com/user/{user}/", folder_abs, folder_rel, user,
+            max_age_days=max_age_days, media_type=media_type, subscription_id=subscription_id,
+        ))
+
+    def _submit(self, job: DownloadJob) -> DownloadJob:
         with self._lock:
             self._prune()
-            if reddit_user and any(
-                j.kind == "reddit" and j.folder_abs == folder_abs and not j.finished
+            if job.kind == "reddit" and any(
+                j.kind == "reddit" and j.folder_abs == job.folder_abs and not j.finished
                 for j in self._jobs.values()
             ):
-                raise UploadError("A Reddit profile is already being downloaded into that folder")
+                raise FolderBusyError("A Reddit profile is already being downloaded into that folder")
             self._jobs[job.id] = job
         self._pool.submit(self._run, job)
         return job
 
     @staticmethod
-    def _reddit_folder(folder: Optional[str], user: str) -> tuple[str, str]:
+    def reddit_folder(folder: Optional[str], user: str) -> tuple[str, str]:
         """A profile goes into a folder named after the user, inside the chosen folder
         (or the chosen folder itself if it already is that user's folder)."""
         parent_abs, parent_rel = resolve_folder(folder)

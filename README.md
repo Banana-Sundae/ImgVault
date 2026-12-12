@@ -219,6 +219,8 @@ ImgVault can download every photo and video a Reddit user has submitted. Images 
 - **Crossposts and repeat posts** of the same upload or link are downloaded only once, even across different users saved into the same folder.
 - **Files already in your library** are not kept: after each download, the file is compared byte for byte with every library file of the same size (and with the destination folder). A match is deleted at once and counted as a duplicate. This also catches the same picture uploaded again in a new post. Only exact copies count; re-compressed or resized versions still come through, and the **Similar Photos** section of Cleanup finds those.
 
+**Keeping a folder updated automatically:** in the download prompt, pick **Every 6 hours**, **Daily** or **Weekly** under **Keep this folder updated** (or add one under **Settings → General → Reddit auto-downloads → Link a folder**). The folder is linked to that profile: the first download starts straight away, and after that ImgVault checks for new posts on the schedule. The settings section lists every linked folder with its last result and next check, and lets you change the frequency or media type, check now, pause, or unlink (downloaded files stay). To stay light on spinning disks, scheduled checks run one folder at a time with a short pause between them, wait while the library is being scanned, and only walk posts newer than the last successful check (plus two days' overlap). Runs appear in Upload → From link like any other download, marked *auto*.
+
 **From the command line:** `scripts/reddit_download.py` does the same with more options. It's included in the image, so on Unraid you can save straight into the library:
 
 ```bash

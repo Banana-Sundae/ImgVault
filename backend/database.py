@@ -133,6 +133,26 @@ def init_db():
         )
     """)
 
+    # Folders kept in sync with a Reddit user's posts on a schedule
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS reddit_subscriptions (
+            id TEXT PRIMARY KEY,
+            folder TEXT NOT NULL UNIQUE,
+            reddit_user TEXT NOT NULL,
+            frequency TEXT NOT NULL,
+            media_type TEXT NOT NULL DEFAULT 'all',
+            initial_max_age_days INTEGER,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            next_run_at REAL,
+            last_run_at REAL,
+            last_success_at REAL,
+            last_status TEXT,
+            last_error TEXT,
+            last_files INTEGER
+        )
+    """)
+
     conn.commit()
     conn.close()
 
@@ -1032,3 +1052,75 @@ def get_recent_photos(limit: int = 200) -> tuple[list[dict], int]:
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows], total
+
+
+# ── Scheduled Reddit downloads ────────────────────────────────────
+
+_SUB_COLUMNS = {"reddit_user", "frequency", "media_type", "initial_max_age_days", "enabled",
+                "next_run_at", "last_run_at", "last_success_at", "last_status", "last_error", "last_files"}
+
+
+def list_reddit_subscriptions() -> list[dict]:
+    conn = get_db()
+    try:
+        rows = conn.execute("SELECT * FROM reddit_subscriptions ORDER BY folder COLLATE NOCASE").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_reddit_subscription(sub_id: str) -> Optional[dict]:
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT * FROM reddit_subscriptions WHERE id = ?", (sub_id,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_reddit_subscription_by_folder(folder: str) -> Optional[dict]:
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT * FROM reddit_subscriptions WHERE folder = ?", (folder,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def create_reddit_subscription(sub: dict) -> dict:
+    conn = get_db()
+    try:
+        conn.execute(
+            """INSERT INTO reddit_subscriptions
+               (id, folder, reddit_user, frequency, media_type, initial_max_age_days, enabled, created_at, next_run_at)
+               VALUES (:id, :folder, :reddit_user, :frequency, :media_type, :initial_max_age_days, :enabled,
+                       :created_at, :next_run_at)""",
+            sub,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return get_reddit_subscription(sub["id"])
+
+
+def update_reddit_subscription(sub_id: str, **fields) -> Optional[dict]:
+    fields = {k: v for k, v in fields.items() if k in _SUB_COLUMNS}
+    if fields:
+        conn = get_db()
+        try:
+            assignments = ", ".join(f"{k} = :{k}" for k in fields)
+            conn.execute(f"UPDATE reddit_subscriptions SET {assignments} WHERE id = :id", {**fields, "id": sub_id})
+            conn.commit()
+        finally:
+            conn.close()
+    return get_reddit_subscription(sub_id)
+
+
+def delete_reddit_subscription(sub_id: str) -> bool:
+    conn = get_db()
+    try:
+        cur = conn.execute("DELETE FROM reddit_subscriptions WHERE id = ?", (sub_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
