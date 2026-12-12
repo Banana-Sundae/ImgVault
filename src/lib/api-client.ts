@@ -588,6 +588,8 @@ export interface RedditProgress {
   maxAgeDays?: number | null;
   /** Media filter applied when starting the job */
   mediaType?: RedditMediaType;
+  /** Started by the folder's Reddit schedule rather than by hand */
+  scheduled?: boolean;
 }
 
 export interface DownloadJob {
@@ -677,4 +679,92 @@ export async function fetchDownloadJobs(): Promise<DownloadJob[]> {
 /** Cancels a running download, or removes a finished one from the list. */
 export async function cancelDownloadJob(id: string): Promise<void> {
   await uploadApi(`${API_BASE}/upload/jobs/${id}`, { method: 'DELETE' });
+}
+
+// ── Folders kept in sync with a Reddit profile ──────────────────────
+
+export type RedditFrequency = '6h' | 'daily' | 'weekly';
+
+export const REDDIT_FREQUENCY_LABELS: Record<RedditFrequency, string> = {
+  '6h': 'Every 6 hours',
+  daily: 'Daily',
+  weekly: 'Weekly',
+};
+
+export interface RedditSubscription {
+  id: string;
+  /** Library folder the posts are saved into ('' = top level) */
+  folder: string;
+  user: string;
+  frequency: RedditFrequency;
+  mediaType: RedditMediaType;
+  initialMaxAgeDays: number | null;
+  enabled: boolean;
+  createdAt: string;
+  /** null while paused */
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  lastSuccessAt: string | null;
+  lastStatus: 'running' | 'queued' | 'done' | 'error' | 'cancelled' | 'skipped' | 'interrupted' | null;
+  lastError: string | null;
+  /** New files saved by the last run */
+  lastFiles: number | null;
+  /** The download job of the run in progress */
+  jobId: string | null;
+}
+
+export interface NewRedditSubscription {
+  /** Username, u/name or profile link */
+  user: string;
+  folder: string;
+  userSubfolder?: boolean;
+  frequency: RedditFrequency;
+  mediaType?: RedditMediaType;
+  /** First run only: posts from the last N days (null = everything) */
+  initialMaxAgeDays?: number | null;
+  /** Start the first download straight away (default) */
+  runNow?: boolean;
+}
+
+export async function fetchRedditSubscriptions(): Promise<RedditSubscription[]> {
+  if (!(await isApiAvailable())) return [];
+  const res = await uploadApi<{ items: RedditSubscription[] }>(`${API_BASE}/reddit/subscriptions`);
+  return res.items;
+}
+
+export async function createRedditSubscription(sub: NewRedditSubscription): Promise<RedditSubscription> {
+  return uploadApi(`${API_BASE}/reddit/subscriptions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      user: sub.user,
+      folder: sub.folder,
+      user_subfolder: sub.userSubfolder ?? true,
+      frequency: sub.frequency,
+      media_type: sub.mediaType ?? 'all',
+      initial_max_age_days: sub.initialMaxAgeDays ?? null,
+      run_now: sub.runNow ?? true,
+    }),
+  });
+}
+
+export async function updateRedditSubscription(
+  id: string,
+  changes: { frequency?: RedditFrequency; enabled?: boolean; mediaType?: RedditMediaType },
+): Promise<RedditSubscription> {
+  return uploadApi(`${API_BASE}/reddit/subscriptions/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ frequency: changes.frequency, enabled: changes.enabled, media_type: changes.mediaType }),
+  });
+}
+
+/** Unlink the folder. Files already downloaded stay in the library. */
+export async function deleteRedditSubscription(id: string): Promise<void> {
+  await uploadApi(`${API_BASE}/reddit/subscriptions/${id}`, { method: 'DELETE' });
+}
+
+/** Check for new posts now instead of waiting for the schedule. */
+export async function runRedditSubscription(id: string): Promise<RedditSubscription> {
+  return uploadApi(`${API_BASE}/reddit/subscriptions/${id}/run`, { method: 'POST' });
 }

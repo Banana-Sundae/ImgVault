@@ -4,6 +4,7 @@ import { cn } from '@/lib/utils';
 import { fetchSettings, updateSetting, fetchIndexStatus, triggerReindex, triggerQuickReindex, fetchStats } from '@/lib/api-client';
 import LoginSettings from '@/components/LoginSettings';
 import RedditSettings from '@/components/RedditSettings';
+import RedditSubscriptions from '@/components/RedditSubscriptions';
 import { toast } from 'sonner';
 import CleanupView from './CleanupView';
 import StatsDashboard from './StatsDashboard';
@@ -196,6 +197,9 @@ export default function SettingsView({ onSelectPhoto }: SettingsViewProps) {
 
             {/* Reddit login for profile downloads */}
             <RedditSettings />
+
+            {/* Folders linked to a Reddit profile, refreshed on a schedule */}
+            <RedditSubscriptions />
 
             {/* Appearance */}
             <section className="space-y-3">

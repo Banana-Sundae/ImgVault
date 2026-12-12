@@ -21,6 +21,7 @@ import {
   fetchLibraryFolders, createLibraryFolder, uploadFile, startUrlDownload,
   fetchDownloadJobs, cancelDownloadJob, type DownloadJob, type RedditMediaType,
   fetchRedditLogin, saveRedditLogin, removeRedditLogin, type RedditLogin,
+  createRedditSubscription, REDDIT_FREQUENCY_LABELS, type RedditFrequency,
 } from '@/lib/api-client';
 
 // Keep in step with IMAGE_EXTENSIONS / VIDEO_EXTENSIONS in backend/indexer.py
@@ -335,7 +336,8 @@ function RedditJobRow({ job, running, onCancel }: { job: DownloadJob; running: b
   const r = job.reddit!;
   const filterTags = [
     r.mediaType === 'videos' ? 'videos only' : r.mediaType === 'images' ? 'photos only' : '',
-    r.maxAgeDays ? `last ${r.maxAgeDays}d` : '',
+    r.scheduled ? 'auto' : '',
+    r.maxAgeDays ? `last ${Math.ceil(r.maxAgeDays)}d` : '',
   ].filter(Boolean).join(' · ');
   const notes = [
     r.alreadyDownloaded ? `${r.alreadyDownloaded.toLocaleString()} posts already downloaded` : '',
@@ -594,6 +596,7 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
   const [redditRangeMode, setRedditRangeMode] = useState<'all' | 'days'>('all');
   const [redditDays, setRedditDays] = useState('30');
   const [redditMediaType, setRedditMediaType] = useState<RedditMediaType>('all');
+  const [redditSchedule, setRedditSchedule] = useState<RedditFrequency | 'off'>('off');
 
   const startDownload = async (opts?: { maxAgeDays?: number | null; mediaType?: RedditMediaType }) => {
     const link = url.trim();
@@ -636,7 +639,33 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
       }
       maxAgeDays = parsed;
     }
-    startDownload({ maxAgeDays, mediaType: redditMediaType });
+    if (redditSchedule === 'off') {
+      startDownload({ maxAgeDays, mediaType: redditMediaType });
+      return;
+    }
+    linkFolder(maxAgeDays, redditSchedule);
+  };
+
+  /** Link the folder to the profile: the schedule starts the first download now, then keeps it updated. */
+  const linkFolder = async (maxAgeDays: number | null, frequency: RedditFrequency) => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const sub = await createRedditSubscription({
+        user: url.trim(), folder, userSubfolder, frequency,
+        mediaType: redditMediaType, initialMaxAgeDays: maxAgeDays,
+      });
+      toast.success(`“${folderLabel(sub.folder)}” will be updated from u/${sub.user} ${REDDIT_FREQUENCY_LABELS[frequency].toLowerCase()}`, {
+        description: 'Change or stop it in Settings → Reddit auto-downloads.',
+      });
+      setUrl('');
+      setRedditPromptOpen(false);
+      refreshJobs();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not link the folder');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleCancelJob = async (job: DownloadJob) => {
@@ -972,6 +1001,37 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
                 </div>
               </div>
 
+              {/* Keep the folder updated on a schedule */}
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-foreground">Keep this folder updated</label>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {(['off', '6h', 'daily', 'weekly'] as const).map((id) => {
+                    const active = redditSchedule === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setRedditSchedule(id)}
+                        className={cn(
+                          'px-2 py-1.5 rounded-md text-xs font-medium border transition-colors',
+                          active
+                            ? 'border-primary bg-primary/10 text-primary'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground hover:bg-secondary/50',
+                        )}
+                      >
+                        {id === 'off' ? 'Just once' : REDDIT_FREQUENCY_LABELS[id]}
+                      </button>
+                    );
+                  })}
+                </div>
+                {redditSchedule !== 'off' && (
+                  <p className="text-[11px] text-muted-foreground fade-in">
+                    The folder is linked to u/{redditUser}: new posts are downloaded {REDDIT_FREQUENCY_LABELS[redditSchedule].toLowerCase()}.
+                    The time range above applies to this first download only.
+                  </p>
+                )}
+              </div>
+
               <p className="text-[11px] text-muted-foreground">
                 Saving into {userSubfolder
                   ? <><span className="font-medium text-foreground">{redditUser}</span> inside “{folderLabel(folder)}”</>
@@ -985,7 +1045,7 @@ export default function UploadDialog({ open, onOpenChange, currentFolder, onUplo
               </Button>
               <Button size="sm" onClick={handleConfirmRedditDownload} disabled={submitting} className="gap-1.5">
                 {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <UserRound className="h-3.5 w-3.5" />}
-                Start download
+                {redditSchedule === 'off' ? 'Start download' : 'Link folder and download'}
               </Button>
             </div>
           </DialogContent>
