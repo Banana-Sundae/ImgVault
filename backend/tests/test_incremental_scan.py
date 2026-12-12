@@ -327,3 +327,34 @@ def test_scheduled_scans_stops_on_event():
     stop.set()
     t.join(timeout=2)
     assert not t.is_alive()
+
+
+def test_file_uploaded_during_scan_is_kept(monkeypatch):
+    """A file added (and indexed by the upload path) after the scan walked its folder must survive cleanup."""
+    build_library()
+    scan()
+
+    real_update = main.update_file_stat_batch
+    added = []
+
+    def update_and_upload(entries):
+        real_update(entries)
+        if not added:  # first call happens right after the directory walk
+            path = make_image("2024/uploaded_mid_scan.jpg", (9, 9, 9))
+            added.append(main._index_uploaded_file(path))
+
+    monkeypatch.setattr(main, "update_file_stat_batch", update_and_upload)
+    scan()
+
+    assert added and added[0]
+    assert "2024/uploaded_mid_scan.jpg" in rows()
+
+
+def test_deleted_file_is_removed():
+    build_library()
+    scan()
+    thumb = rows()["2024/a.jpg"]["thumbnail_path"]
+    os.remove(os.path.join(PHOTOS, "2024/a.jpg"))
+    scan()
+    assert "2024/a.jpg" not in rows()
+    assert not os.path.exists(os.path.join(THUMBS, thumb))

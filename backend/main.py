@@ -67,21 +67,6 @@ NEEDS_TRANSCODE = {".mov", ".avi", ".mkv", ".wmv", ".flv", ".m4v"}
 NEEDS_IMAGE_CONVERT = {".heic", ".heif", ".tiff", ".tif", ".bmp", ".avif"}
 
 
-def get_current_media_paths() -> set[str]:
-    """Return all current media paths on disk relative to PHOTOS_DIR (skipping hidden dirs/files)."""
-    current_paths = set()
-    root_dir = os.path.realpath(PHOTOS_DIR)
-    for root, dirnames, files in os.walk(root_dir):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-        for filename in files:
-            if filename.startswith("."):
-                continue
-            if os.path.splitext(filename)[1].lower() in ALL_EXTENSIONS:
-                full_path = os.path.join(root, filename)
-                current_paths.add(os.path.relpath(full_path, root_dir))
-    return current_paths
-
-
 BATCH_SIZE = 50  # Commit every N photos
 WORKER_THREADS = INDEX_THREADS  # Parallel file processing threads (INDEX_THREADS, default 1)
 
@@ -363,9 +348,13 @@ def run_indexer(force_full: bool = False, quick: bool = False):
             upsert_photos_batch(batch)
         update_file_stat_batch(stat_batch)
 
-        # Clean up removed files. When files were processed, walk the disk again so
-        # files uploaded while this scan was running are not dropped.
-        current_paths = get_current_media_paths() if all_files else seen_paths
+        # Clean up removed files. Rows not seen by the walk may belong to files uploaded
+        # or downloaded while this scan was running, so only drop those whose file is
+        # really gone (one stat() each, instead of walking the whole library again).
+        current_paths = seen_paths | {
+            p for p in get_indexed_paths() - seen_paths
+            if os.path.exists(os.path.join(root_dir, p))
+        }
         removed = remove_missing_photos(current_paths)
         if removed:
             for entry in removed:
