@@ -32,7 +32,7 @@ from database import (
 from indexer import (
     PHOTOS_DIR, THUMB_DIR, ALL_EXTENSIONS, generate_thumbnail, generate_video_thumbnail,
     INDEX_THREADS, INDEX_LOW_PRIORITY, INDEX_ON_STARTUP, INDEX_INTERVAL_HOURS,
-    stat_unchanged, lower_io_priority,
+    legacy_modified_at, stat_unchanged, lower_io_priority,
 )
 
 logger = logging.getLogger("snapvault")
@@ -93,7 +93,12 @@ def _thumbnail_ok(entry: dict) -> bool:
 
 
 def _stat_fields(st: os.stat_result) -> dict:
-    return {"file_size": st.st_size, "file_mtime_ns": st.st_mtime_ns, "file_inode": st.st_ino}
+    return {
+        "file_size": st.st_size,
+        "file_modified_at": legacy_modified_at(st.st_mtime),
+        "file_mtime_ns": st.st_mtime_ns,
+        "file_inode": st.st_ino,
+    }
 
 
 def _process_single_file(args):
@@ -201,7 +206,6 @@ def _process_single_file(args):
         "phash": phash,
         "country": geo.get("country"),
         "city": geo.get("city"),
-        "file_modified_at": _dt.fromtimestamp(file_stat.st_mtime).isoformat(),
         **_stat_fields(file_stat),
     }
 
@@ -271,6 +275,7 @@ def run_indexer(force_full: bool = False, quick: bool = False):
         # Collect file paths to process in a single walk (skipping hidden dirs/files)
         root_dir = os.path.realpath(PHOTOS_DIR)
         all_files = []
+        seen_paths = set()
         unchanged = 0
         stat_backfill = []  # unchanged rows from before mtimes were stored
         for dirpath, dirnames, files in os.walk(root_dir):
@@ -281,13 +286,13 @@ def run_indexer(force_full: bool = False, quick: bool = False):
                 if os.path.splitext(filename)[1].lower() not in ALL_EXTENSIONS:
                     continue
                 full_path = os.path.join(dirpath, filename)
+                rel = os.path.relpath(full_path, root_dir)
+                seen_paths.add(rel)
                 if quick:
-                    rel = os.path.relpath(full_path, root_dir)
                     if rel in known_paths:
                         continue
                 elif known:
                     # Incremental: decide from stat() alone; never open an unchanged file
-                    rel = os.path.relpath(full_path, root_dir)
                     entry = known.get(rel)
                     if entry is not None:
                         try:
@@ -358,9 +363,9 @@ def run_indexer(force_full: bool = False, quick: bool = False):
             upsert_photos_batch(batch)
         update_file_stat_batch(stat_batch)
 
-        # Clean up removed files. Walk the disk again: files uploaded while this scan
-        # was running are not in the earlier list and must not be dropped.
-        current_paths = get_current_media_paths()
+        # Clean up removed files. When files were processed, walk the disk again so
+        # files uploaded while this scan was running are not dropped.
+        current_paths = get_current_media_paths() if all_files else seen_paths
         removed = remove_missing_photos(current_paths)
         if removed:
             for entry in removed:
@@ -402,10 +407,9 @@ def purge_stale_photos(paths: list[str]) -> list[dict]:
     return removed
 
 
-def _scheduled_scans(hours: int):
+def _scheduled_scans(hours: int, stop_event: threading.Event):
     """Run an incremental scan every `hours` hours (INDEX_INTERVAL_HOURS)."""
-    while True:
-        time.sleep(hours * 3600)
+    while not stop_event.wait(hours * 3600):
         if not _start_indexer_thread():
             logger.info("Scheduled index scan skipped: a scan is already running")
 
@@ -419,10 +423,13 @@ async def lifespan(app: FastAPI):
         _start_indexer_thread()
     else:
         logger.info("Startup index scan disabled (INDEX_ON_STARTUP=0); use Settings to rescan")
+    stop_event = threading.Event()
     if INDEX_INTERVAL_HOURS > 0:
-        threading.Thread(target=_scheduled_scans, args=(INDEX_INTERVAL_HOURS,), daemon=True).start()
+        threading.Thread(
+            target=_scheduled_scans, args=(INDEX_INTERVAL_HOURS, stop_event), daemon=True
+        ).start()
     yield
-    # Shutdown: nothing needed
+    stop_event.set()
 
 
 app = FastAPI(title="SnapVault API", version="1.0.0", lifespan=lifespan)

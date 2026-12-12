@@ -149,7 +149,15 @@ def test_changed_file_is_reprocessed(change, track_opens):
     else:
         # Same size, new content and a different mtime
         make_image("2024/a.jpg", (10, 10, 10))
+        with open(target, "r+b") as f:
+            data = f.read()
+            if len(data) < old["file_size"]:
+                f.write(b"\x00" * (old["file_size"] - len(data)))
+            elif len(data) > old["file_size"]:
+                # Ensure identical size by padding the original smaller image wouldn't apply; fail clearly
+                assert len(data) == old["file_size"]
         st = os.stat(target)
+        assert st.st_size == old["file_size"]
         os.utime(target, ns=(st.st_atime_ns, old["file_mtime_ns"] + 5_000_000_000))
 
     _tracker.opened.clear()
@@ -168,6 +176,7 @@ def test_changed_file_is_reprocessed(change, track_opens):
 
 
 def test_touched_file_with_same_content_is_read_once_then_skipped(track_opens):
+    import indexer
     build_library()
     _tracker.active = False
     scan()
@@ -179,8 +188,10 @@ def test_touched_file_with_same_content_is_read_once_then_skipped(track_opens):
     _tracker.active = True
     scan()
     assert track_opens  # hashed once to confirm the content
+    st = os.stat(target)
     row = rows()["2024/b.jpg"]
-    assert row["file_mtime_ns"] == os.stat(target).st_mtime_ns
+    assert row["file_mtime_ns"] == st.st_mtime_ns
+    assert row["file_modified_at"] == indexer.legacy_modified_at(st.st_mtime)
     assert row["indexed_at"] == old["indexed_at"]  # not reprocessed, only stat recorded
 
     _tracker.opened.clear()
@@ -263,9 +274,56 @@ def test_inode_check_is_opt_in():
     entry = {"file_size": st.st_size, "file_mtime_ns": st.st_mtime_ns, "file_inode": st.st_ino + 1}
     assert stat_unchanged(entry, st, check_inode=False) is True
     assert stat_unchanged(entry, st, check_inode=True) is False
+    # Zero inode is still treated as a stored value (not missing)
+    zero_entry = {"file_size": st.st_size, "file_mtime_ns": st.st_mtime_ns, "file_inode": 0}
+    assert stat_unchanged(zero_entry, st, check_inode=True) is (st.st_ino == 0)
 
 
 def test_index_threads_default_is_one():
     import indexer
     assert indexer._env_int("INDEX_THREADS_UNSET_FOR_TEST", 1, minimum=1) == 1
     assert main.WORKER_THREADS == int(os.environ.get("INDEX_THREADS", 1))
+
+
+def test_env_parsers_handle_edge_cases(monkeypatch):
+    import indexer
+    monkeypatch.setenv("TEST_INT_EMPTY", "")
+    monkeypatch.setenv("TEST_INT_BAD", "abc")
+    monkeypatch.setenv("TEST_INT_NEG", "-3")
+    assert indexer._env_int("TEST_INT_EMPTY", 4, minimum=1) == 4
+    assert indexer._env_int("TEST_INT_BAD", 4, minimum=1) == 4
+    assert indexer._env_int("TEST_INT_NEG", 4, minimum=1) == 1
+
+    monkeypatch.setenv("TEST_BOOL_EMPTY", "  ")
+    monkeypatch.setenv("TEST_BOOL_OFF", "off")
+    monkeypatch.setenv("TEST_BOOL_FALSE", "False")
+    monkeypatch.setenv("TEST_BOOL_ONE", "1")
+    assert indexer._env_bool("TEST_BOOL_EMPTY", True) is True
+    assert indexer._env_bool("TEST_BOOL_EMPTY", False) is False
+    assert indexer._env_bool("TEST_BOOL_OFF", True) is False
+    assert indexer._env_bool("TEST_BOOL_FALSE", True) is False
+    assert indexer._env_bool("TEST_BOOL_ONE", False) is True
+
+
+def test_upsert_photo_allows_omitted_stat_columns():
+    """Callers such as trash restore omit file_mtime_ns and file_inode."""
+    database.upsert_photo({
+        "id": "abc123", "filename": "r.jpg", "path": "r.jpg", "folder": "Root",
+        "type": "image", "width": 10, "height": 10, "file_size": 100, "duration": None,
+        "date_taken": None, "location": None, "camera": None, "lens": None, "iso": None,
+        "aperture": None, "shutter_speed": None, "gps_lat": None, "gps_lng": None,
+        "thumbnail_path": None, "file_hash": "deadbeef", "phash": None,
+        "country": None, "city": None, "file_modified_at": "2024-01-01T00:00:00",
+    })
+    row = rows()["r.jpg"]
+    assert row["file_mtime_ns"] is None
+    assert row["file_inode"] is None
+
+
+def test_scheduled_scans_stops_on_event():
+    stop = threading.Event()
+    t = threading.Thread(target=main._scheduled_scans, args=(24, stop), daemon=True)
+    t.start()
+    stop.set()
+    t.join(timeout=2)
+    assert not t.is_alive()

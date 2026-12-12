@@ -389,22 +389,12 @@ def get_photo_by_id(photo_id: str) -> Optional[dict]:
     return dict(row) if row else None
 
 
-def get_indexed_hashes() -> dict[str, tuple[Optional[str], Optional[str]]]:
-    """Return a dict of {path: (file_hash, phash)} for all indexed files."""
-    conn = get_db()
-    try:
-        rows = conn.execute("SELECT path, file_hash, phash FROM photos").fetchall()
-        return {row["path"]: (row["file_hash"], row["phash"]) for row in rows}
-    finally:
-        conn.close()
-
-
 def get_indexed_file_state() -> dict[str, dict]:
     """Return {path: {...}} with what the incremental scan needs to decide whether a file changed."""
     conn = get_db()
     try:
         rows = conn.execute(
-            "SELECT path, file_hash, phash, thumbnail_path, file_size, file_modified_at, file_mtime_ns, file_inode "
+            "SELECT path, file_hash, thumbnail_path, file_size, file_modified_at, file_mtime_ns, file_inode "
             "FROM photos"
         ).fetchall()
         return {row["path"]: dict(row) for row in rows}
@@ -417,13 +407,16 @@ def update_file_stat_batch(entries: list[dict]):
     if not entries:
         return
     conn = get_db()
-    conn.executemany(
-        "UPDATE photos SET file_size=:file_size, file_mtime_ns=:file_mtime_ns, file_inode=:file_inode "
-        "WHERE path=:path",
-        entries,
-    )
-    conn.commit()
-    conn.close()
+    try:
+        conn.executemany(
+            "UPDATE photos SET file_size=:file_size, file_modified_at=:file_modified_at, "
+            "file_mtime_ns=:file_mtime_ns, file_inode=:file_inode "
+            "WHERE path=:path",
+            entries,
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def get_paths_by_size(size: int) -> list[str]:

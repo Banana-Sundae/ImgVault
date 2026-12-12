@@ -116,13 +116,11 @@ def legacy_modified_at(mtime: float) -> str:
     return datetime.fromtimestamp(mtime).isoformat()
 
 
-def stat_unchanged(entry: Optional[dict], st: os.stat_result, check_inode: bool = INDEX_CHECK_INODE) -> Optional[bool]:
+def stat_unchanged(entry: Optional[dict], st: os.stat_result, check_inode: bool = INDEX_CHECK_INODE) -> bool:
     """Compare a stat() result with what the DB holds for the file.
 
-    True:  size and mtime (and inode, if enabled) match; the file need not be opened.
-    False: the file is new or changed.
-    None:  the row predates stored mtimes and its legacy timestamp doesn't match
-           exactly, so only reading the file can tell.
+    Returns True when size and mtime (and inode, if enabled) match so the file
+    need not be opened, or False otherwise.
     """
     if not entry:
         return False
@@ -132,12 +130,10 @@ def stat_unchanged(entry: Optional[dict], st: os.stat_result, check_inode: bool 
     if stored_ns is None:
         # Rows indexed before file_mtime_ns existed: the old ISO timestamp is
         # derived from the same mtime, so an exact match is just as good.
-        if entry.get("file_modified_at") == legacy_modified_at(st.st_mtime):
-            return True
-        return None
+        return entry.get("file_modified_at") == legacy_modified_at(st.st_mtime)
     if stored_ns != st.st_mtime_ns:
         return False
-    if check_inode and entry.get("file_inode") and entry["file_inode"] != st.st_ino:
+    if check_inode and entry.get("file_inode") is not None and entry["file_inode"] != st.st_ino:
         return False
     return True
 
@@ -169,9 +165,21 @@ def lower_io_priority() -> bool:
     try:
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
         IOPRIO_WHO_PROCESS, IOPRIO_CLASS_IDLE, IOPRIO_CLASS_SHIFT = 1, 3, 13
-        return libc.syscall(nr, IOPRIO_WHO_PROCESS, tid, IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT) == 0
-    except Exception:
+        rc = libc.syscall(
+            ctypes.c_long(nr),
+            ctypes.c_long(IOPRIO_WHO_PROCESS),
+            ctypes.c_long(tid),
+            ctypes.c_long(IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT),
+        )
+        if rc != 0:
+            err = ctypes.get_errno()
+            logger.debug("ioprio_set failed (errno=%d: %s)", err, os.strerror(err) if err else "unknown")
+            return False
+        return True
+    except Exception as e:
+        logger.debug("ioprio_set failed: %s", e)
         return False
 
 
